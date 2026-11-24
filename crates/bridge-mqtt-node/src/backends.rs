@@ -68,6 +68,9 @@ impl RmQmiCardBackend {
             slot
         };
 
+        // 0 = allocate a new logical channel; >0 = reuse the given channel.
+        // The basic channel (0 on the card) is owned by the modem and QMI
+        // rejects APDUs on it (status 1, code 48).
         let channel = if channel == 0 {
             block_on(client.open_channel(slot, aid))
                 .map_err(|err| format!("open logical channel: {err}"))?
@@ -99,8 +102,16 @@ impl CardBackend for RmQmiCardBackend {
     }
 
     async fn transmit(&self, apdu: &[u8]) -> Result<Vec<u8>, String> {
+        if apdu.is_empty() {
+            return Err("empty APDU".into());
+        }
+        let mut command = apdu.to_vec();
+        // Only derive logical-channel bits when using an auxiliary channel.
+        if self.info.channel != 0 {
+            command[0] = (command[0] & 0xFC) | (self.info.channel as u8 & 0x03);
+        }
         let mut client = self.client.lock().map_err(|err| err.to_string())?;
-        block_on(client.transmit(self.info.slot as u8, self.info.channel as u8, apdu))
+        block_on(client.transmit(self.info.slot as u8, self.info.channel as u8, &command))
             .map_err(|err| err.to_string())
     }
 
