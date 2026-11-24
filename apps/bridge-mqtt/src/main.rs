@@ -21,7 +21,6 @@ struct Args {
 
 #[derive(Deserialize)]
 struct AppConfig {
-    region: String,
     node_id: String,
     secret: String,
     broker: BrokerConfig,
@@ -116,7 +115,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .or(config.broker.password);
 
     let runtime_config = Config {
-        region: config.region,
         node_id: config.node_id,
         secret,
         broker_host: config.broker.host,

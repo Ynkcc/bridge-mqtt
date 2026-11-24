@@ -1,5 +1,5 @@
 //! Regional trust: every envelope carries an HMAC proof derived from a shared
-//! region secret. Any peer can verify it; no broker-side role configuration is
+//! MQTT secret. Any peer can verify it; no broker-side role configuration is
 //! needed and MQTT credentials only guard transport access.
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -32,8 +32,8 @@ pub fn random_id() -> String {
 fn canonical(envelope: &Envelope) -> Result<Vec<u8>, ProtocolError> {
     let payload = serde_json::to_string(&envelope.payload)?;
     Ok(format!(
-        "{}|{}|{}|{}|{}|{}",
-        envelope.id, envelope.region, envelope.from, envelope.to, envelope.ts, payload
+        "{}|{}|{}|{}|{}",
+        envelope.id, envelope.from, envelope.to, envelope.ts, payload
     )
     .into_bytes())
 }
@@ -45,13 +45,13 @@ fn mac(secret: &str, envelope: &Envelope) -> Result<[u8; 32], ProtocolError> {
     Ok(hmac.finalize().into_bytes().into())
 }
 
-/// Attach the regional proof to an outgoing envelope.
+/// Attach the MQTT proof to an outgoing envelope.
 pub fn sign(envelope: &mut Envelope, secret: &str) -> Result<(), ProtocolError> {
     envelope.proof = hex::encode(mac(secret, envelope)?);
     Ok(())
 }
 
-/// Verify that an envelope was produced by a peer holding the region secret.
+/// Verify that an envelope was produced by a peer holding the MQTT secret.
 pub fn verify(envelope: &Envelope, secret: &str) -> bool {
     let Ok(received) = hex::decode(&envelope.proof) else {
         return false;
@@ -73,7 +73,6 @@ mod tests {
     #[test]
     fn proof_verifies_only_with_the_right_secret() {
         let mut envelope = Envelope::new(
-            "lab",
             "a",
             "b",
             Payload::Discover {

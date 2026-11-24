@@ -1,4 +1,4 @@
-//! Wire protocol for the regional MQTT SIM bridge.
+//! Wire protocol for the MQTT SIM bridge.
 
 pub mod crypto;
 pub mod message;

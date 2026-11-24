@@ -41,7 +41,7 @@ pub enum Payload {
         aid: Option<String>,
         channel: Option<i32>,
     },
-    /// Ask the region for a card with the given properties.
+    /// Ask the deployment for a card with the given properties.
     Discover {
         request_id: String,
         needs: Vec<Capability>,
@@ -106,26 +106,19 @@ pub enum Payload {
 pub struct Envelope {
     /// Unique message id, used by the receiver for de-duplication.
     pub id: String,
-    pub region: String,
     pub from: NodeId,
     pub to: NodeId,
     /// Unix timestamp in milliseconds.
     pub ts: u64,
     pub payload: Payload,
-    /// Hex HMAC-SHA256 over the canonical fields; proves regional membership.
+    /// Hex HMAC-SHA256 over the canonical fields; proves deployment membership.
     pub proof: String,
 }
 
 impl Envelope {
-    pub fn new(
-        region: impl Into<String>,
-        from: impl Into<String>,
-        to: impl Into<String>,
-        payload: Payload,
-    ) -> Self {
+    pub fn new(from: impl Into<String>, to: impl Into<String>, payload: Payload) -> Self {
         Self {
             id: crate::crypto::random_id(),
-            region: region.into(),
             from: from.into(),
             to: to.into(),
             ts: crate::crypto::now_ms(),
@@ -169,7 +162,6 @@ mod tests {
     #[test]
     fn envelope_roundtrip() {
         let mut envelope = Envelope::new(
-            "lab",
             "a",
             BROADCAST,
             Payload::Discover {
@@ -185,7 +177,6 @@ mod tests {
     #[test]
     fn session_id_is_extracted() {
         let envelope = Envelope::new(
-            "lab",
             "a",
             "b",
             Payload::ApduReq {

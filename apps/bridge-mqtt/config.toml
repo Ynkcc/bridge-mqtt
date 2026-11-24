@@ -1,14 +1,13 @@
 # 所有节点使用同一份配置结构；角色由 capabilities + 协议运行时决定。
-region = "lab"
 node_id = "node-a"
-# 区域内共享密钥；也可用 MQTT_BRIDGE_SECRET 覆盖。
-secret = "change-me-regional-secret"
+# 整个 MQTT 部署共享同一密钥；也可用 MQTT_BRIDGE_SECRET 覆盖。
+secret = "change-me-mqtt-secret"
 
 [broker]
 host = "e8313533.ala.cn-shenzhen.emqxsl.cn"
 port = 8883
 tls = true
-# MQTT 客户端凭证通过环境变量 MQTT_USERNAME / MQTT_PASSWORD 注入。
+# MQTT 账号见 docs/mqtt-info/auth.csv；通过 MQTT_USERNAME / MQTT_PASSWORD 注入。
 keep_alive_secs = 30
 
 [frontend]

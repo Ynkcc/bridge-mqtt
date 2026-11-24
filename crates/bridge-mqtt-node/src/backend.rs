@@ -15,7 +15,7 @@ pub struct CardInfo {
 
 #[async_trait::async_trait]
 pub trait CardBackend: Send + Sync {
-    /// Stable description announced to the region.
+    /// Stable description announced to peers.
     async fn info(&self) -> CardInfo;
 
     /// Send one APDU to the physical card.

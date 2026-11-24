@@ -21,7 +21,6 @@ use crate::backend::{CardBackend, CardInfo, UimFrontend};
 
 #[derive(Clone, Debug)]
 pub struct Config {
-    pub region: String,
     pub node_id: String,
     pub secret: String,
     pub broker_host: String,
@@ -132,14 +131,18 @@ impl Node {
     }
 
     pub async fn run(&self) -> Result<(), NodeError> {
-        let topics = [
-            bridge_mqtt_protocol::topic::announce_topic(&self.cfg.region),
-            bridge_mqtt_protocol::topic::broadcast_topic(&self.cfg.region),
-            bridge_mqtt_protocol::topic::inbox_topic(&self.cfg.region, &self.cfg.node_id),
-        ];
-        for topic in topics {
+        for topic in [
+            bridge_mqtt_protocol::topic::announce_topic(),
+            bridge_mqtt_protocol::topic::broadcast_topic(),
+        ] {
             self.client.subscribe(topic, QoS::AtLeastOnce).await?;
         }
+        self.client
+            .subscribe(
+                bridge_mqtt_protocol::topic::inbox_topic(&self.cfg.node_id),
+                QoS::AtLeastOnce,
+            )
+            .await?;
 
         let mut capabilities = self.frontend.capabilities();
         if self.card.is_some() && !capabilities.contains(&Capability::CardProvider) {
@@ -160,23 +163,19 @@ impl Node {
             aid: info.as_ref().map(|info| info.aid.clone()),
             channel: info.as_ref().map(|info| info.channel),
         };
-        let announce_topic = bridge_mqtt_protocol::topic::announce_topic(&self.cfg.region);
-        self.publish(&announce_topic, announce.clone(), BROADCAST, true)
+        let announce_topic = bridge_mqtt_protocol::topic::announce_topic();
+        self.publish(announce_topic, announce.clone(), BROADCAST, true)
             .await?;
-        log::info!(
-            "node {} announced in region {}",
-            self.cfg.node_id,
-            self.cfg.region
-        );
+        log::info!("node {} announced", self.cfg.node_id);
 
         let refresher = self.clone();
         let refresh_payload = announce.clone();
-        let refresh_topic = announce_topic.clone();
+        let refresh_topic = announce_topic;
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(30)).await;
                 let _ = refresher
-                    .publish(&refresh_topic, refresh_payload.clone(), BROADCAST, true)
+                    .publish(refresh_topic, refresh_payload.clone(), BROADCAST, true)
                     .await;
             }
         });
@@ -209,7 +208,7 @@ impl Node {
         to: &str,
         retain: bool,
     ) -> Result<Envelope, NodeError> {
-        let mut envelope = Envelope::new(&self.cfg.region, &self.cfg.node_id, to, payload);
+        let mut envelope = Envelope::new(&self.cfg.node_id, to, payload);
         sign(&mut envelope, &self.cfg.secret)?;
         self.client
             .publish(topic, QoS::AtLeastOnce, retain, to_json(&envelope)?)
@@ -218,7 +217,7 @@ impl Node {
     }
 
     async fn send_to(&self, to: &str, payload: Payload) -> Result<Envelope, NodeError> {
-        let topic = bridge_mqtt_protocol::topic::inbox_topic(&self.cfg.region, to);
+        let topic = bridge_mqtt_protocol::topic::inbox_topic(to);
         self.publish(&topic, payload, to, false).await
     }
 
@@ -231,7 +230,7 @@ impl Node {
                 return;
             }
         };
-        if envelope.region != self.cfg.region || !envelope.is_for(&self.cfg.node_id) {
+        if !envelope.is_for(&self.cfg.node_id) {
             return;
         }
         if !verify(&envelope, &self.cfg.secret) {
@@ -491,9 +490,9 @@ pub struct NodeControl {
 
 impl NodeControl {
     async fn send(&self, to: &str, payload: Payload) -> Result<Envelope, NodeError> {
-        let mut envelope = Envelope::new(&self.cfg.region, &self.cfg.node_id, to, payload);
+        let mut envelope = Envelope::new(&self.cfg.node_id, to, payload);
         sign(&mut envelope, &self.cfg.secret)?;
-        let topic = bridge_mqtt_protocol::topic::inbox_topic(&self.cfg.region, to);
+        let topic = bridge_mqtt_protocol::topic::inbox_topic(to);
         self.client
             .publish(topic, QoS::AtLeastOnce, false, to_json(&envelope)?)
             .await?;
@@ -508,7 +507,6 @@ impl NodeControl {
     pub async fn discover(&self) -> Result<String, NodeError> {
         let request_id = bridge_mqtt_protocol::crypto::random_id();
         let mut envelope = Envelope::new(
-            &self.cfg.region,
             &self.cfg.node_id,
             BROADCAST,
             Payload::Discover {
@@ -519,7 +517,7 @@ impl NodeControl {
         sign(&mut envelope, &self.cfg.secret)?;
         self.client
             .publish(
-                bridge_mqtt_protocol::topic::broadcast_topic(&self.cfg.region),
+                bridge_mqtt_protocol::topic::broadcast_topic(),
                 QoS::AtLeastOnce,
                 false,
                 to_json(&envelope)?,

@@ -1,24 +1,18 @@
-//! MQTT topic layout for the peer-to-peer bridge.
-//!
-//! All control traffic lives under `bridge/v1/{region}/`. Inboxes are node
-//! specific; announcements and discovery are regional fan-out topics.
+//! MQTT topics. The whole deployment is one trust domain, so there is no
+//! region segment: every node subscribes to the same fixed set of topics.
 
 pub const VERSION: &str = "bridge/v1";
 
-pub fn announce_topic(region: &str) -> String {
-    format!("{VERSION}/{region}/announce")
+pub fn announce_topic() -> &'static str {
+    "bridge/v1/announce"
 }
 
-pub fn broadcast_topic(region: &str) -> String {
-    format!("{VERSION}/{region}/broadcast")
+pub fn broadcast_topic() -> &'static str {
+    "bridge/v1/broadcast"
 }
 
-pub fn inbox_topic(region: &str, node_id: &str) -> String {
-    format!("{VERSION}/{region}/node/{node_id}/in")
-}
-
-pub fn status_topic(region: &str, node_id: &str) -> String {
-    format!("{VERSION}/{region}/node/{node_id}/status")
+pub fn inbox_topic(node_id: &str) -> String {
+    format!("{VERSION}/node/{node_id}/in")
 }
 
 #[cfg(test)]
@@ -27,11 +21,8 @@ mod tests {
 
     #[test]
     fn topics_are_stable() {
-        assert_eq!(announce_topic("lab"), "bridge/v1/lab/announce");
-        assert_eq!(broadcast_topic("lab"), "bridge/v1/lab/broadcast");
-        assert_eq!(
-            inbox_topic("lab", "oneplus"),
-            "bridge/v1/lab/node/oneplus/in"
-        );
+        assert_eq!(announce_topic(), "bridge/v1/announce");
+        assert_eq!(broadcast_topic(), "bridge/v1/broadcast");
+        assert_eq!(inbox_topic("oneplus"), "bridge/v1/node/oneplus/in");
     }
 }
