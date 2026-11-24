@@ -1,0 +1,25 @@
+# 所有节点使用同一份配置结构；角色由 capabilities + 协议运行时决定。
+region = "lab"
+node_id = "node-a"
+# 区域内共享密钥；也可用 MQTT_BRIDGE_SECRET 覆盖。
+secret = "change-me-regional-secret"
+
+[broker]
+host = "e8313533.ala.cn-shenzhen.emqxsl.cn"
+port = 8883
+tls = true
+# MQTT 客户端凭证通过环境变量 MQTT_USERNAME / MQTT_PASSWORD 注入。
+keep_alive_secs = 30
+
+[frontend]
+capabilities = ["uim_consumer", "controller"]
+auto_bind = true
+
+# 仅当本机确实接入物理卡时才配置 [card]。
+# [card]
+# kind = "qmi"
+# qmicli = "/data/local/tmp/libqmi-android/bin/qmicli"
+# lib_path = "/data/local/tmp/libqmi-android/lib"
+# slot = 2
+# channel = 1
+# aid = "A0000000871002FF86FFFF89FFFFFFFF"
