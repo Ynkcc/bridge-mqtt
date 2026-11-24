@@ -32,11 +32,26 @@ export MQTT_PASSWORD='...'
 
 ## 构建与运行
 
+主进程与 CLI 是两个独立二进制：
+
 ```bash
 cargo test
 cargo build --release
-cargo run -p bridge-mqtt -- --config apps/bridge-mqtt/config.toml
+# 主进程（无 stdin，适合 nohup）
+nohup ./target/release/bridge-mqtt --config apps/bridge-mqtt/config.toml \
+  > bridge.log 2>&1 &
+# 控制端（单独进程，通过 MQTT 协议操作）
+./target/release/bridge-mqtt-cli --config apps/bridge-mqtt/config.toml discover
+./target/release/bridge-mqtt-cli --config apps/bridge-mqtt/config.toml offers
+./target/release/bridge-mqtt-cli --config apps/bridge-mqtt/config.toml open <peer> <offer_id>
+./target/release/bridge-mqtt-cli --config apps/bridge-mqtt/config.toml apdu <session> <hex>
+# 不带命令则进入交互模式
+./target/release/bridge-mqtt-cli --config apps/bridge-mqtt/config.toml
 ```
+
+CLI 只连接主进程的本地 Unix socket（`control_socket`），本身不连 MQTT、不参与协议；
+所有 MQTT 操作都由主进程用自身的会话状态执行。因此多次 CLI 调用之间会话仍然有效。
+CLI 默认 socket 为 `/tmp/bridge-mqtt.sock`，可用 `--socket` 覆盖（需与主进程配置一致）。
 
 每个节点复制 `apps/bridge-mqtt/config.toml`，改 `node_id`、capabilities 和卡配置。
 
@@ -51,9 +66,9 @@ cargo run -p bridge-mqtt -- --config apps/bridge-mqtt/config.toml
 | --- | --- |
 | `discover` | 广播发现请求 |
 | `offers` | 查看收到的卡 offer |
-| `open <peer> <offer_id>` | 与指定节点建立会话 |
-| `sessions` | 查看当前会话 |
-| `apdu <session> <hex>` | 发送 APDU |
+| `open <peer> [offer_id]` | 与指定节点建立会话 |
+| `sessions` | 查看主进程的会话 |
+| `apdu <session> <hex>` | 通过主进程的会话发 APDU |
 | `ctrl <session> <action>` | reset/power_on/power_off/connect/disconnect/atr/status |
 | `close <session> [reason]` | 关闭会话 |
 | `quit` | 退出 |

@@ -1,5 +1,7 @@
 # 所有节点使用同一份配置结构；角色由 capabilities + 协议运行时决定。
 node_id = "node-a"
+# 主进程本地控制 socket，CLI 只连接这里。
+control_socket = "/tmp/bridge-mqtt.sock"
 
 [broker]
 host = "e8313533.ala.cn-shenzhen.emqxsl.cn"

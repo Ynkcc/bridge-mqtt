@@ -80,4 +80,13 @@ impl UimFrontend for LoggingFrontend {
     async fn on_session_ready(&self, session_id: &str, info: &CardInfo) {
         log::info!("session {session_id} ready: {info:?}");
     }
+
+    async fn on_apdu_response(&self, session_id: &str, seq: u64, response: &[u8]) {
+        let hex: String = response.iter().map(|byte| format!("{byte:02X}")).collect();
+        log::info!("apdu response {session_id}/{seq}: {hex}");
+    }
+
+    async fn on_session_closed(&self, session_id: &str, reason: &str) {
+        log::info!("session {session_id} closed: {reason}");
+    }
 }
