@@ -1,7 +1,20 @@
 //! Wire messages. Every message is an authenticated envelope; roles are never
 //! encoded in the node itself, only capabilities and the current session.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use serde::{Deserialize, Serialize};
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn random_id() -> String {
+    format!("{:032x}", rand::random::<u128>())
+}
 
 pub type NodeId = String;
 pub type SessionId = String;
@@ -111,19 +124,16 @@ pub struct Envelope {
     /// Unix timestamp in milliseconds.
     pub ts: u64,
     pub payload: Payload,
-    /// Hex HMAC-SHA256 over the canonical fields; proves deployment membership.
-    pub proof: String,
 }
 
 impl Envelope {
     pub fn new(from: impl Into<String>, to: impl Into<String>, payload: Payload) -> Self {
         Self {
-            id: crate::crypto::random_id(),
+            id: random_id(),
             from: from.into(),
             to: to.into(),
-            ts: crate::crypto::now_ms(),
+            ts: now_ms(),
             payload,
-            proof: String::new(),
         }
     }
 
@@ -161,7 +171,7 @@ mod tests {
 
     #[test]
     fn envelope_roundtrip() {
-        let mut envelope = Envelope::new(
+        let envelope = Envelope::new(
             "a",
             BROADCAST,
             Payload::Discover {
@@ -169,7 +179,6 @@ mod tests {
                 needs: vec![Capability::CardProvider],
             },
         );
-        envelope.proof = "00".into();
         let json = to_json(&envelope).unwrap();
         assert_eq!(from_json(&json).unwrap(), envelope);
     }

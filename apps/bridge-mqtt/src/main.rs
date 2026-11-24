@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bridge_mqtt_node::{
-    CardBackend, Config, LoggingFrontend, MockCardBackend, Node, QmiCardBackend,
+    CardBackend, Config, LoggingFrontend, MockCardBackend, Node, RmQmiCardBackend,
 };
 use bridge_mqtt_protocol::{Capability, ControlAction};
 use clap::Parser;
@@ -10,7 +10,7 @@ use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 #[derive(Parser)]
-#[command(name = "bridge-mqtt", about = "Regional peer-to-peer SIM bridge node")]
+#[command(name = "bridge-mqtt", about = "Peer-to-peer MQTT SIM bridge node")]
 struct Args {
     #[arg(short, long, default_value = "config.toml")]
     config: String,
@@ -22,7 +22,6 @@ struct Args {
 #[derive(Deserialize)]
 struct AppConfig {
     node_id: String,
-    secret: String,
     broker: BrokerConfig,
     frontend: FrontendConfig,
     card: Option<CardConfig>,
@@ -47,22 +46,18 @@ struct FrontendConfig {
 #[derive(Deserialize)]
 struct CardConfig {
     kind: String,
-    #[serde(default)]
-    qmicli: String,
-    #[serde(default)]
-    lib_path: String,
     #[serde(default = "default_slot")]
-    slot: i32,
+    slot: u8,
     #[serde(default = "default_channel")]
-    channel: i32,
+    channel: u8,
     #[serde(default)]
     aid: String,
 }
 
-fn default_slot() -> i32 {
+fn default_slot() -> u8 {
     2
 }
-fn default_channel() -> i32 {
+fn default_channel() -> u8 {
     1
 }
 
@@ -85,16 +80,17 @@ fn build_card(config: Option<CardConfig>) -> Result<Option<Arc<dyn CardBackend>>
     };
     match config.kind.as_str() {
         "mock" => Ok(Some(Arc::new(MockCardBackend::new(
-            config.slot,
-            config.channel,
+            config.slot as i32,
+            config.channel as i32,
         )))),
-        "qmi" => Ok(Some(Arc::new(QmiCardBackend::new(
-            config.qmicli,
-            config.lib_path,
-            config.slot,
-            config.channel,
-            config.aid,
-        )))),
+        "qmi" => {
+            let aid = hex::decode(&config.aid).map_err(|err| format!("bad AID: {err}"))?;
+            Ok(Some(Arc::new(RmQmiCardBackend::new(
+                config.slot,
+                config.channel,
+                &aid,
+            )?)))
+        }
         other => Err(format!("unknown card backend: {other}")),
     }
 }
@@ -106,7 +102,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let text = std::fs::read_to_string(&args.config)?;
     let config: AppConfig = toml::from_str(&text)?;
 
-    let secret = std::env::var("MQTT_BRIDGE_SECRET").unwrap_or(config.secret);
     let username = std::env::var("MQTT_USERNAME")
         .ok()
         .or(config.broker.username);
@@ -116,7 +111,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let runtime_config = Config {
         node_id: config.node_id,
-        secret,
         broker_host: config.broker.host,
         broker_port: config.broker.port,
         tls: config.broker.tls,

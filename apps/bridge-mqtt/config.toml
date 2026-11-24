@@ -1,7 +1,5 @@
 # 所有节点使用同一份配置结构；角色由 capabilities + 协议运行时决定。
 node_id = "node-a"
-# 整个 MQTT 部署共享同一密钥；也可用 MQTT_BRIDGE_SECRET 覆盖。
-secret = "change-me-mqtt-secret"
 
 [broker]
 host = "e8313533.ala.cn-shenzhen.emqxsl.cn"
@@ -14,11 +12,10 @@ keep_alive_secs = 30
 capabilities = ["uim_consumer", "controller"]
 auto_bind = true
 
-# 仅当本机确实接入物理卡时才配置 [card]。
+# 仅当本机确实接入物理卡时才配置 [card]，使用纯 Rust rm-qmi（无需 qmicli）。
 # [card]
 # kind = "qmi"
-# qmicli = "/data/local/tmp/libqmi-android/bin/qmicli"
-# lib_path = "/data/local/tmp/libqmi-android/lib"
-# slot = 2
-# channel = 1
+# slot = 0        # 0 = 自动选择 ready 的 USIM
+# channel = 1     # 0 = 打开新的逻辑通道
 # aid = "A0000000871002FF86FFFF89FFFFFFFF"
+# kind = "mock"   # 协议联调用的内存卡

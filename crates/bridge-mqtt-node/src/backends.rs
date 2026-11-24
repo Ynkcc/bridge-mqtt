@@ -1,9 +1,12 @@
-//! Built-in card backends.
+//! Built-in card backends. No external command-line tools are used.
 
-use std::process::Command;
+use std::sync::Mutex;
 
 use async_trait::async_trait;
 use bridge_mqtt_protocol::ControlAction;
+use futures::executor::block_on;
+use rm_client_core::LocalUim;
+use rm_qmi::{BusSocket, QmiClient, QrtrTransport};
 
 use crate::backend::{CardBackend, CardInfo};
 
@@ -42,103 +45,72 @@ impl CardBackend for MockCardBackend {
     }
 }
 
-/// Physical card via `qmicli`. Runs synchronously on a blocking thread.
-pub struct QmiCardBackend {
-    qmicli: String,
-    lib_path: String,
-    slot: i32,
-    channel: i32,
-    aid: String,
+/// Physical card through the pure-Rust QRTR/QMI client (`rm-qmi`).
+pub struct RmQmiCardBackend {
+    client: Mutex<QmiClient<QrtrTransport<BusSocket>>>,
+    info: CardInfo,
 }
 
-impl QmiCardBackend {
-    pub fn new(
-        qmicli: impl Into<String>,
-        lib_path: impl Into<String>,
-        slot: i32,
-        channel: i32,
-        aid: impl Into<String>,
-    ) -> Self {
-        Self {
-            qmicli: qmicli.into(),
-            lib_path: lib_path.into(),
-            slot,
-            channel,
-            aid: aid.into(),
-        }
+impl RmQmiCardBackend {
+    pub fn new(slot: u8, channel: u8, aid: &[u8]) -> Result<Self, String> {
+        let transport =
+            QrtrTransport::open_socket().map_err(|err| format!("open QRTR socket: {err}"))?;
+        let mut client = QmiClient::new(transport);
+
+        let slot = if slot == 0 {
+            let state = block_on(client.state()).map_err(|err| format!("UIM state: {err}"))?;
+            state
+                .iter()
+                .find(|(_, info)| info.present && info.ready)
+                .map(|(slot, _)| *slot)
+                .ok_or("no ready USIM found")?
+        } else {
+            slot
+        };
+
+        let channel = if channel == 0 {
+            block_on(client.open_channel(slot, aid))
+                .map_err(|err| format!("open logical channel: {err}"))?
+        } else {
+            channel
+        };
+
+        let atr = block_on(client.state())
+            .ok()
+            .and_then(|state| state.get(&slot).and_then(|info| info.atr.clone()))
+            .map(|bytes| bytes.iter().map(|byte| format!("{byte:02X}")).collect());
+
+        Ok(Self {
+            client: Mutex::new(client),
+            info: CardInfo {
+                slot: slot as i32,
+                channel: channel as i32,
+                aid: aid.iter().map(|byte| format!("{byte:02X}")).collect(),
+                atr,
+            },
+        })
     }
-}
-
-fn run_qmicli(qmicli: &str, lib_path: &str, args: &[String]) -> Result<String, String> {
-    let output = Command::new(qmicli)
-        .env("LD_LIBRARY_PATH", lib_path)
-        .args(args)
-        .output()
-        .map_err(|err| format!("run {qmicli}: {err}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    if stdout.is_empty() {
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        return Err(format!("qmicli produced no output: {}", stderr.trim()));
-    }
-    Ok(stdout)
-}
-
-fn completed_value(text: &str) -> Option<&str> {
-    let pos = text.find("completed:")?;
-    Some(text[pos + "completed:".len()..].trim())
 }
 
 #[async_trait]
-impl CardBackend for QmiCardBackend {
+impl CardBackend for RmQmiCardBackend {
     async fn info(&self) -> CardInfo {
-        CardInfo {
-            slot: self.slot,
-            channel: self.channel,
-            aid: self.aid.clone(),
-            atr: None,
-        }
+        self.info.clone()
     }
 
     async fn transmit(&self, apdu: &[u8]) -> Result<Vec<u8>, String> {
-        if apdu.is_empty() {
-            return Err("empty APDU".into());
-        }
-        let mut command = apdu.to_vec();
-        command[0] = (command[0] & 0xFC) | (self.channel as u8 & 0x03);
-        let apdu_hex: String = command.iter().map(|byte| format!("{byte:02X}")).collect();
-        let args = vec![
-            "-d".to_string(),
-            "qrtr://0".to_string(),
-            format!(
-                "--uim-send-apdu={},{},{}",
-                self.slot, self.channel, apdu_hex
-            ),
-        ];
-        let qmicli = self.qmicli.clone();
-        let lib_path = self.lib_path.clone();
-        let out = tokio::task::spawn_blocking(move || run_qmicli(&qmicli, &lib_path, &args))
-            .await
-            .map_err(|err| err.to_string())??;
-        let value = completed_value(&out).ok_or_else(|| format!("APDU failed: {out}"))?;
+        let mut client = self.client.lock().map_err(|err| err.to_string())?;
+        block_on(client.transmit(self.info.slot as u8, self.info.channel as u8, apdu))
+            .map_err(|err| err.to_string())
+    }
 
-        let bytes = value.as_bytes();
-        let mut response = Vec::new();
-        let mut i = 0;
-        while i + 1 < bytes.len() {
-            while i < bytes.len() && matches!(bytes[i], b' ' | b':' | b'\t' | b'\n' | b'\r') {
-                i += 1;
-            }
-            if i + 1 >= bytes.len() {
-                break;
-            }
-            let hi = (bytes[i] as char).to_digit(16);
-            let lo = (bytes[i + 1] as char).to_digit(16);
-            match (hi, lo) {
-                (Some(hi), Some(lo)) => response.push((hi as u8) << 4 | lo as u8),
-                _ => break,
-            }
-            i += 2;
+    async fn control(&self, action: ControlAction) -> Result<(), String> {
+        if action != ControlAction::Reset {
+            return Ok(());
         }
-        Ok(response)
+        let mut client = self.client.lock().map_err(|err| err.to_string())?;
+        block_on(client.reset(self.info.slot as u8))
+            .map(|_| ())
+            .map_err(|err| err.to_string())
     }
 }

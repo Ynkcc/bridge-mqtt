@@ -11,8 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bridge_mqtt_protocol::{
-    sign, to_json, verify, Capability, ControlAction, Envelope, NodeId, Payload, SessionId,
-    BROADCAST,
+    random_id, to_json, Capability, ControlAction, Envelope, NodeId, Payload, SessionId, BROADCAST,
 };
 use rumqttc::{AsyncClient, Event, EventLoop, Incoming, MqttOptions, QoS, Transport};
 use tokio::sync::Mutex;
@@ -22,7 +21,6 @@ use crate::backend::{CardBackend, CardInfo, UimFrontend};
 #[derive(Clone, Debug)]
 pub struct Config {
     pub node_id: String,
-    pub secret: String,
     pub broker_host: String,
     pub broker_port: u16,
     pub tls: bool,
@@ -56,8 +54,6 @@ pub struct OfferInfo {
 pub enum NodeError {
     #[error("MQTT client: {0}")]
     Mqtt(#[from] rumqttc::ClientError),
-    #[error("protocol: {0}")]
-    Protocol(#[from] bridge_mqtt_protocol::ProtocolError),
     #[error("JSON: {0}")]
     Json(#[from] serde_json::Error),
     #[error("{0}")]
@@ -208,8 +204,7 @@ impl Node {
         to: &str,
         retain: bool,
     ) -> Result<Envelope, NodeError> {
-        let mut envelope = Envelope::new(&self.cfg.node_id, to, payload);
-        sign(&mut envelope, &self.cfg.secret)?;
+        let envelope = Envelope::new(&self.cfg.node_id, to, payload);
         self.client
             .publish(topic, QoS::AtLeastOnce, retain, to_json(&envelope)?)
             .await?;
@@ -231,10 +226,6 @@ impl Node {
             }
         };
         if !envelope.is_for(&self.cfg.node_id) {
-            return;
-        }
-        if !verify(&envelope, &self.cfg.secret) {
-            log::warn!("rejected untrusted envelope from {}", envelope.from);
             return;
         }
         if !self.record_seen(&envelope.id).await {
@@ -265,7 +256,7 @@ impl Node {
                     let info = self.card.as_ref().unwrap().info().await;
                     let offer = Payload::Offer {
                         request_id: request_id.clone(),
-                        offer_id: bridge_mqtt_protocol::crypto::random_id(),
+                        offer_id: random_id(),
                         slot: info.slot,
                         aid: info.aid.clone(),
                         atr: info.atr.clone(),
@@ -490,8 +481,7 @@ pub struct NodeControl {
 
 impl NodeControl {
     async fn send(&self, to: &str, payload: Payload) -> Result<Envelope, NodeError> {
-        let mut envelope = Envelope::new(&self.cfg.node_id, to, payload);
-        sign(&mut envelope, &self.cfg.secret)?;
+        let envelope = Envelope::new(&self.cfg.node_id, to, payload);
         let topic = bridge_mqtt_protocol::topic::inbox_topic(to);
         self.client
             .publish(topic, QoS::AtLeastOnce, false, to_json(&envelope)?)
@@ -505,8 +495,8 @@ impl NodeControl {
 
     /// Broadcast a discovery request; match the returned request_id to offers.
     pub async fn discover(&self) -> Result<String, NodeError> {
-        let request_id = bridge_mqtt_protocol::crypto::random_id();
-        let mut envelope = Envelope::new(
+        let request_id = random_id();
+        let envelope = Envelope::new(
             &self.cfg.node_id,
             BROADCAST,
             Payload::Discover {
@@ -514,7 +504,6 @@ impl NodeControl {
                 needs: vec![Capability::CardProvider],
             },
         );
-        sign(&mut envelope, &self.cfg.secret)?;
         self.client
             .publish(
                 bridge_mqtt_protocol::topic::broadcast_topic(),
@@ -527,7 +516,7 @@ impl NodeControl {
     }
 
     pub async fn open_session(&self, peer: &str, offer_id: &str) -> Result<SessionId, NodeError> {
-        let session_id = bridge_mqtt_protocol::crypto::random_id();
+        let session_id = random_id();
         self.sessions.lock().await.insert(
             session_id.clone(),
             SessionInfo {
