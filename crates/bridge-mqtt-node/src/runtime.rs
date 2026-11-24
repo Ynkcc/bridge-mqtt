@@ -81,7 +81,9 @@ impl Node {
     ) -> Result<Self, NodeError> {
         let mut options = MqttOptions::new(cfg.node_id.clone(), &cfg.broker_host, cfg.broker_port);
         options.set_keep_alive(Duration::from_secs(cfg.keep_alive_secs));
-        options.set_clean_session(true);
+        // A persistent session lets the broker queue QoS 1 messages sent
+        // while a node is temporarily offline.
+        options.set_clean_session(false);
         if cfg.tls {
             options.set_transport(Transport::tls_with_default_config());
         }
@@ -126,7 +128,7 @@ impl Node {
             .collect()
     }
 
-    pub async fn run(&self) -> Result<(), NodeError> {
+    async fn subscribe_topics(&self) -> Result<(), NodeError> {
         for topic in [
             bridge_mqtt_protocol::topic::announce_topic(),
             bridge_mqtt_protocol::topic::broadcast_topic(),
@@ -139,6 +141,11 @@ impl Node {
                 QoS::AtLeastOnce,
             )
             .await?;
+        Ok(())
+    }
+
+    pub async fn run(&self) -> Result<(), NodeError> {
+        self.subscribe_topics().await?;
 
         let mut capabilities = self.frontend.capabilities();
         if self.card.is_some() && !capabilities.contains(&Capability::CardProvider) {
@@ -187,6 +194,9 @@ impl Node {
                 }
                 Ok(Event::Incoming(Incoming::ConnAck(connack))) => {
                     log::info!("MQTT connected: {connack:?}");
+                    if let Err(err) = self.subscribe_topics().await {
+                        log::warn!("resubscribe failed: {err}");
+                    }
                 }
                 Ok(_) => {}
                 Err(err) => {
