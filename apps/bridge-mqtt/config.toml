@@ -1,5 +1,7 @@
 # 所有节点使用同一份配置结构；角色由 capabilities + 协议运行时决定。
 node_id = "node-a"
+# MQTT 主题命名空间，用于环境/租户隔离。
+topic_prefix = "bridge"
 # 主进程本地控制 socket，CLI 只连接这里。
 control_socket = "/tmp/bridge-mqtt.sock"
 

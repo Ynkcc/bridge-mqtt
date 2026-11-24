@@ -5,18 +5,26 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use bridge_mqtt_node::{CardBackend, Config, MockCardBackend, Node, NodeControl, RmQmiCardBackend};
-use bridge_mqtt_protocol::{Capability, CardId, ControlAction};
+use bridge_mqtt_protocol::{
+    validate_node_id, Capability, CardId, ControlAction, TopicError, Topics, DEFAULT_PREFIX,
+};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[derive(Deserialize)]
 pub struct AppConfig {
     pub node_id: String,
+    #[serde(default = "default_topic_prefix")]
+    pub topic_prefix: String,
     pub broker: BrokerConfig,
     pub frontend: FrontendConfig,
     #[serde(default)]
     pub cards: Vec<CardConfig>,
     pub control_socket: Option<String>,
+}
+
+fn default_topic_prefix() -> String {
+    DEFAULT_PREFIX.to_string()
 }
 
 #[derive(Deserialize)]
@@ -58,9 +66,16 @@ pub fn load_config(path: &str) -> Result<AppConfig, Box<dyn std::error::Error>> 
     Ok(toml::from_str(&std::fs::read_to_string(path)?)?)
 }
 
-pub fn runtime_config(config: &AppConfig, node_id: Option<String>) -> Config {
-    Config {
-        node_id: node_id.unwrap_or_else(|| config.node_id.clone()),
+pub fn runtime_config(
+    config: &AppConfig,
+    node_id: Option<String>,
+) -> Result<Config, TopicError> {
+    let node_id = node_id.unwrap_or_else(|| config.node_id.clone());
+    validate_node_id(&node_id)?;
+    let topics = Topics::new(&config.topic_prefix)?;
+    Ok(Config {
+        node_id,
+        topics,
         broker_host: config.broker.host.clone(),
         broker_port: config.broker.port,
         tls: config.broker.tls,
@@ -71,7 +86,7 @@ pub fn runtime_config(config: &AppConfig, node_id: Option<String>) -> Config {
             .ok()
             .or_else(|| config.broker.password.clone()),
         keep_alive_secs: config.broker.keep_alive_secs.unwrap_or(30),
-    }
+    })
 }
 
 pub fn control_socket(config: &AppConfig) -> String {

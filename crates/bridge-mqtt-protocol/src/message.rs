@@ -127,6 +127,23 @@ pub enum Payload {
     },
 }
 
+impl Payload {
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            Payload::SessionOpen { session_id, .. }
+            | Payload::SessionAccept { session_id, .. }
+            | Payload::SessionReject { session_id, .. }
+            | Payload::ApduReq { session_id, .. }
+            | Payload::ApduResp { session_id, .. }
+            | Payload::ControlReq { session_id, .. }
+            | Payload::ControlResp { session_id, .. }
+            | Payload::Heartbeat { session_id }
+            | Payload::SessionClose { session_id, .. } => Some(session_id),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Envelope {
     /// Unique message id, used by the receiver for de-duplication.
@@ -154,18 +171,7 @@ impl Envelope {
     }
 
     pub fn session_id(&self) -> Option<&str> {
-        match &self.payload {
-            Payload::SessionOpen { session_id, .. }
-            | Payload::SessionAccept { session_id, .. }
-            | Payload::SessionReject { session_id, .. }
-            | Payload::ApduReq { session_id, .. }
-            | Payload::ApduResp { session_id, .. }
-            | Payload::ControlReq { session_id, .. }
-            | Payload::ControlResp { session_id, .. }
-            | Payload::Heartbeat { session_id }
-            | Payload::SessionClose { session_id, .. } => Some(session_id),
-            _ => None,
-        }
+        self.payload.session_id()
     }
 }
 

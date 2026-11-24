@@ -10,10 +10,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bridge_mqtt_protocol::{
-    random_id, to_json, Capability, CardId, CardSpec, ControlAction, Envelope, NodeId, Payload,
-    SessionId, BROADCAST,
+    from_json, random_id, to_json, validate_node_id, Capability, CardId, CardSpec, ControlAction,
+    Envelope, NodeId, Payload, SessionId, TopicError, TopicRef, Topics, BROADCAST,
 };
-use rumqttc::{AsyncClient, Event, EventLoop, Incoming, MqttOptions, QoS, Transport};
+use rumqttc::{AsyncClient, Event, EventLoop, Incoming, LastWill, MqttOptions, QoS, Transport};
 use tokio::sync::Mutex;
 
 use crate::backend::{CardBackend, CardInfo, UimFrontend};
@@ -21,6 +21,7 @@ use crate::backend::{CardBackend, CardInfo, UimFrontend};
 #[derive(Clone, Debug)]
 pub struct Config {
     pub node_id: String,
+    pub topics: Topics,
     pub broker_host: String,
     pub broker_port: u16,
     pub tls: bool,
@@ -58,6 +59,8 @@ pub enum NodeError {
     Mqtt(#[from] rumqttc::ClientError),
     #[error("JSON: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("topic: {0}")]
+    Topic(#[from] TopicError),
     #[error("{0}")]
     Other(String),
 }
@@ -91,11 +94,20 @@ impl Node {
         cards: BTreeMap<CardId, Arc<dyn CardBackend>>,
         frontend: Arc<dyn UimFrontend>,
     ) -> Result<Self, NodeError> {
+        validate_node_id(&cfg.node_id)?;
         let mut options = MqttOptions::new(cfg.node_id.clone(), &cfg.broker_host, cfg.broker_port);
         options.set_keep_alive(Duration::from_secs(cfg.keep_alive_secs));
         // A persistent session lets the broker queue QoS 1 messages sent
         // while a node is temporarily offline.
         options.set_clean_session(false);
+        // Retained empty payload clears presence if the node drops offline.
+        let will_topic = cfg.topics.announce_topic(&cfg.node_id)?;
+        options.set_last_will(LastWill::new(
+            will_topic,
+            Vec::new(),
+            QoS::AtLeastOnce,
+            true,
+        ));
         if cfg.tls {
             options.set_transport(Transport::tls_with_default_config());
         }
@@ -151,18 +163,9 @@ impl Node {
     }
 
     async fn subscribe_topics(&self) -> Result<(), NodeError> {
-        for topic in [
-            bridge_mqtt_protocol::topic::announce_topic(),
-            bridge_mqtt_protocol::topic::broadcast_topic(),
-        ] {
+        for topic in self.cfg.topics.subscriptions(&self.cfg.node_id)? {
             self.client.subscribe(topic, QoS::AtLeastOnce).await?;
         }
-        self.client
-            .subscribe(
-                bridge_mqtt_protocol::topic::inbox_topic(&self.cfg.node_id),
-                QoS::AtLeastOnce,
-            )
-            .await?;
         Ok(())
     }
 
@@ -186,8 +189,8 @@ impl Node {
             capabilities,
             cards: card_specs.clone(),
         };
-        let announce_topic = bridge_mqtt_protocol::topic::announce_topic();
-        self.publish(announce_topic, announce.clone(), BROADCAST, true)
+        let announce_topic = self.cfg.topics.announce_topic(&self.cfg.node_id)?;
+        self.publish(&announce_topic, announce.clone(), BROADCAST, true)
             .await?;
         log::info!(
             "node {} announced {} card(s)",
@@ -197,12 +200,11 @@ impl Node {
 
         let refresher = self.clone();
         let refresh_payload = announce.clone();
-        let refresh_topic = announce_topic;
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(30)).await;
                 let _ = refresher
-                    .publish(refresh_topic, refresh_payload.clone(), BROADCAST, true)
+                    .publish(&announce_topic, refresh_payload.clone(), BROADCAST, true)
                     .await;
             }
         });
@@ -246,7 +248,10 @@ impl Node {
     }
 
     async fn send_to(&self, to: &str, payload: Payload) -> Result<Envelope, NodeError> {
-        let topic = bridge_mqtt_protocol::topic::inbox_topic(to);
+        let topic = self
+            .cfg
+            .topics
+            .direct_topic(to, payload.session_id())?;
         self.publish(&topic, payload, to, false).await
     }
 
@@ -261,15 +266,31 @@ impl Node {
     }
 
     pub(crate) async fn handle_publish(&self, topic: &str, bytes: &[u8]) {
+        let parsed = match self.cfg.topics.parse(topic) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                log::warn!("unexpected topic {topic:?}: {err}");
+                return;
+            }
+        };
+        if bytes.is_empty() {
+            if matches!(parsed, TopicRef::Presence { .. }) {
+                log::debug!("presence cleared on {topic}");
+            } else {
+                log::warn!("empty message on {topic}");
+            }
+            return;
+        }
         let text = String::from_utf8_lossy(bytes);
-        let envelope = match bridge_mqtt_protocol::from_json(&text) {
+        let envelope = match from_json(&text) {
             Ok(envelope) => envelope,
             Err(err) => {
                 log::warn!("bad JSON on {topic}: {err}");
                 return;
             }
         };
-        if !envelope.is_for(&self.cfg.node_id) {
+        if let Err(err) = parsed.validate(&envelope, &self.cfg.node_id) {
+            log::warn!("dropping message on {topic}: {err}");
             return;
         }
         if !self.record_seen(&envelope.id).await {
@@ -543,8 +564,11 @@ pub struct NodeControl {
 
 impl NodeControl {
     async fn send(&self, to: &str, payload: Payload) -> Result<Envelope, NodeError> {
+        let topic = self
+            .cfg
+            .topics
+            .direct_topic(to, payload.session_id())?;
         let envelope = Envelope::new(&self.cfg.node_id, to, payload);
-        let topic = bridge_mqtt_protocol::topic::inbox_topic(to);
         self.client
             .publish(topic, QoS::AtLeastOnce, false, to_json(&envelope)?)
             .await?;
@@ -582,7 +606,7 @@ impl NodeControl {
         );
         self.client
             .publish(
-                bridge_mqtt_protocol::topic::broadcast_topic(),
+                self.cfg.topics.discover_topic(),
                 QoS::AtLeastOnce,
                 false,
                 to_json(&envelope)?,

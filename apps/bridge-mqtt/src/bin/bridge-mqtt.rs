@@ -26,7 +26,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let socket = control_socket(&config);
 
     let node = Node::new(
-        runtime_config(&config, None),
+        runtime_config(&config, None)?,
         build_cards(&config.cards)?,
         Arc::new(LoggingFrontend::with_capabilities(
             config.frontend.capabilities,

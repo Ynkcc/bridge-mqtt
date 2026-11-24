@@ -7,9 +7,8 @@
 ## 设计（精简版）
 
 - **整个 MQTT 部署是一个信任域**：没有 region、没有应用层签名。安全由
-  broker 账号 + TLS 承担。topic 固定为
-  `bridge/v1/announce`、`bridge/v1/broadcast`、`bridge/v1/node/{id}/in`，
-  回复直接按 `node_id` 寻址。
+  broker 账号 + TLS 承担。topic 由可配置前缀与协议版本生成，并按用途分层；
+  所有 `node_id` / `session_id` 都做合法性校验，`Envelope` 寻址必须与 topic 一致。
 - **按卡请求**：一个节点可通过 `[[cards]]` 提供多张卡，每张卡有独立 `card_id`。
   `Discover` 可按 `card_id` / `aid` 过滤；提供者每张匹配的卡回一个 `Offer`；
   `SessionOpen` 绑定具体 `card_id`，后续 APDU/控制消息按会话路由到该卡的后端。
@@ -18,6 +17,28 @@
   接收端按消息 id 去重；`SessionClose` 释放。
 - **物理卡**：纯 Rust `rm-qmi`（`features = ["qrtr"]`）+ `rm-client-core`，
   不调用 `qmicli`，不依赖外部二进制或动态库。
+
+## Topic 设计
+
+设 `{prefix}` 为配置项 `topic_prefix`（默认 `bridge`）。v2 布局按用途拆开：
+
+| Topic | 方向 | retain | 用途 |
+| --- | --- | --- | --- |
+| `{prefix}/v2/presence/{node_id}` | 发布 | 是 | 节点能力/卡列表；空 payload 表示离线（LWT） |
+| `{prefix}/v2/discover` | 广播 | 否 | `Discover` 请求 |
+| `{prefix}/v2/node/{node_id}/inbox` | 定向 | 否 | 无会话消息，例如 `Offer` |
+| `{prefix}/v2/node/{node_id}/session/{session_id}/in` | 定向 | 否 | `SessionOpen` / APDU / 控制 / 心跳 / 关闭 |
+
+节点订阅 `presence/+`、`discover`、自身 `inbox` 和
+`node/{self}/session/+/in`。`session_id` 进入 topic 后，broker 可以按会话做
+ACL，运维也可以只订阅单个会话做排障；全局审计订阅 `{prefix}/#`。
+
+所有消息都是 QoS 1，接收端按 `Envelope.id` 去重。topic 解析后会校验：
+广播消息必须 `to = "*"`，定向消息必须 `to` 与 topic 中的目标节点一致，
+会话 topic 还必须与 payload 的 `session_id` 一致；不一致直接丢弃并告警。
+`node_id` / `session_id` 不允许 `/`、`+`、`#`、空白或控制字符，防止越权订阅。
+
+这是破坏性升级：所有节点需同时切换到 v2。
 
 ## 连接信息
 
