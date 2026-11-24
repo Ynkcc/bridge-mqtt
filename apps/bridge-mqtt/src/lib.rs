@@ -1,10 +1,11 @@
 //! Shared config, command dispatch and local control channel.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
 use bridge_mqtt_node::{CardBackend, Config, MockCardBackend, Node, NodeControl, RmQmiCardBackend};
-use bridge_mqtt_protocol::{Capability, ControlAction};
+use bridge_mqtt_protocol::{Capability, CardId, ControlAction};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -13,7 +14,8 @@ pub struct AppConfig {
     pub node_id: String,
     pub broker: BrokerConfig,
     pub frontend: FrontendConfig,
-    pub card: Option<CardConfig>,
+    #[serde(default)]
+    pub cards: Vec<CardConfig>,
     pub control_socket: Option<String>,
 }
 
@@ -33,8 +35,9 @@ pub struct FrontendConfig {
     pub auto_bind: Option<bool>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 pub struct CardConfig {
+    pub id: String,
     pub kind: String,
     #[serde(default = "default_slot")]
     pub slot: u8,
@@ -78,25 +81,38 @@ pub fn control_socket(config: &AppConfig) -> String {
         .unwrap_or_else(|| format!("/tmp/bridge-mqtt-{}.sock", config.node_id))
 }
 
-pub fn build_card(config: Option<CardConfig>) -> Result<Option<Arc<dyn CardBackend>>, String> {
-    let Some(config) = config else {
-        return Ok(None);
-    };
+fn build_backend(config: &CardConfig) -> Result<Arc<dyn CardBackend>, String> {
     match config.kind.as_str() {
-        "mock" => Ok(Some(Arc::new(MockCardBackend::new(
+        "mock" => Ok(Arc::new(MockCardBackend::new(
             config.slot as i32,
             config.channel as i32,
-        )))),
+        ))),
         "qmi" => {
             let aid = hex::decode(&config.aid).map_err(|err| format!("bad AID: {err}"))?;
-            Ok(Some(Arc::new(RmQmiCardBackend::new(
+            Ok(Arc::new(RmQmiCardBackend::new(
                 config.slot,
                 config.channel,
                 &aid,
-            )?)))
+            )?))
         }
         other => Err(format!("unknown card backend: {other}")),
     }
+}
+
+pub fn build_cards(
+    configs: &[CardConfig],
+) -> Result<BTreeMap<CardId, Arc<dyn CardBackend>>, String> {
+    let mut cards = BTreeMap::new();
+    for config in configs {
+        if config.id.is_empty() {
+            return Err("card id must not be empty".into());
+        }
+        if cards.contains_key(&config.id) {
+            return Err(format!("duplicate card id: {}", config.id));
+        }
+        cards.insert(config.id.clone(), build_backend(config)?);
+    }
+    Ok(cards)
 }
 
 fn parse_action(value: &str) -> Option<ControlAction> {
@@ -131,25 +147,56 @@ impl Cli {
         let command = parts.next().unwrap_or("");
         match command {
             "discover" => {
-                let id = self.control.discover().await.map_err(|e| e.to_string())?;
+                let card_id = parts.next().filter(|v| *v != "-");
+                let aid = parts.next().filter(|v| *v != "-");
+                let id = self
+                    .control
+                    .discover(card_id, aid)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 let _ = writeln!(out, "request {id}");
+            }
+            "cards" => {
+                for spec in self.control.local_cards().await {
+                    let _ = writeln!(
+                        out,
+                        "{} slot={} channel={} aid={} atr={:?}",
+                        spec.card_id, spec.slot, spec.channel, spec.aid, spec.atr
+                    );
+                }
             }
             "offers" => {
                 for offer in self.node.offers().await {
-                    let _ = writeln!(out, "{} {} {:?}", offer.peer, offer.offer_id, offer.info);
+                    let _ = writeln!(
+                        out,
+                        "{} {} {} peer={} slot={} channel={} aid={} atr={:?}",
+                        offer.offer_id,
+                        offer.card_id,
+                        offer.spec.card_id,
+                        offer.peer,
+                        offer.spec.slot,
+                        offer.spec.channel,
+                        offer.spec.aid,
+                        offer.spec.atr
+                    );
                 }
             }
             "sessions" => {
                 for (id, info) in self.node.sessions().await {
-                    let _ = writeln!(out, "{id} peer={} state={:?}", info.peer, info.state);
+                    let _ = writeln!(
+                        out,
+                        "{id} peer={} card={} state={:?}",
+                        info.peer,
+                        info.card_id.as_deref().unwrap_or("-"),
+                        info.state
+                    );
                 }
             }
             "open" => {
-                let peer = parts.next().ok_or("usage: open <peer> [offer]")?;
-                let offer = parts.next().unwrap_or("");
+                let offer_id = parts.next().ok_or("usage: open <offer_id>")?;
                 let session = self
                     .control
-                    .open_session(peer, offer)
+                    .open_session(offer_id)
                     .await
                     .map_err(|e| e.to_string())?;
                 let _ = writeln!(out, "session {session}");
@@ -187,7 +234,7 @@ impl Cli {
                     .map_err(|e| e.to_string())?;
             }
             "help" => {
-                let _ = writeln!(out, "commands: discover | offers | sessions | open <peer> [offer] | apdu <session> <hex> | ctrl <session> <action> | close <session> | quit");
+                let _ = writeln!(out, "commands: cards | discover [card_id|-) [aid|-] | offers | sessions | open <offer_id> | apdu <session> <hex> | ctrl <session> <action> | close <session> | quit");
             }
             "" => {}
             other => return Err(format!("unknown command: {other}")),

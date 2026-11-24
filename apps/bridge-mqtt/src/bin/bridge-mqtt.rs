@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use bridge_mqtt::{build_card, control_socket, load_config, run_control_server, runtime_config};
+use bridge_mqtt::{build_cards, control_socket, load_config, run_control_server, runtime_config};
 use bridge_mqtt_node::{LoggingFrontend, Node};
 use clap::Parser;
 
@@ -27,7 +27,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let node = Node::new(
         runtime_config(&config, None),
-        build_card(config.card)?,
+        build_cards(&config.cards)?,
         Arc::new(LoggingFrontend::with_capabilities(
             config.frontend.capabilities,
         )),
@@ -52,12 +52,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.auto || config.frontend.auto_bind.unwrap_or(false) {
         tokio::spawn(async move {
             loop {
-                let _ = control.discover().await;
+                let _ = control.discover(None, None).await;
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 if node.sessions().await.is_empty() {
                     if let Some(offer) = node.offers().await.into_iter().next() {
-                        match control.open_session(&offer.peer, &offer.offer_id).await {
-                            Ok(session) => println!("[auto] session {session} via {}", offer.peer),
+                        match control.open_session(&offer.offer_id).await {
+                            Ok(session) => println!(
+                                "[auto] session {session} card={} via {}",
+                                offer.card_id, offer.peer
+                            ),
                             Err(err) => eprintln!("[auto] open failed: {err}"),
                         }
                     }

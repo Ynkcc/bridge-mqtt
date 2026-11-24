@@ -1,17 +1,17 @@
 //! Unified MQTT node runtime.
 //!
-//! Every node runs the same loop: announce capabilities, discover peers, bind
-//! sessions, and exchange correlated APDU/control messages. There is no
-//! server/client mode switch; the protocol decides who provides a card and
-//! who consumes one for each session.
+//! Every node runs the same loop: announce its cards, discover cards by id,
+//! bind a session to one specific card, and route APDU/control messages to
+//! that card's backend. No server/client mode switch exists.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bridge_mqtt_protocol::{
-    random_id, to_json, Capability, ControlAction, Envelope, NodeId, Payload, SessionId, BROADCAST,
+    random_id, to_json, Capability, CardId, CardSpec, ControlAction, Envelope, NodeId, Payload,
+    SessionId, BROADCAST,
 };
 use rumqttc::{AsyncClient, Event, EventLoop, Incoming, MqttOptions, QoS, Transport};
 use tokio::sync::Mutex;
@@ -39,6 +39,7 @@ pub enum SessionState {
 #[derive(Clone, Debug)]
 pub struct SessionInfo {
     pub peer: NodeId,
+    pub card_id: Option<CardId>,
     pub state: SessionState,
 }
 
@@ -47,7 +48,8 @@ pub struct OfferInfo {
     pub request_id: String,
     pub offer_id: String,
     pub peer: NodeId,
-    pub info: CardInfo,
+    pub card_id: CardId,
+    pub spec: CardSpec,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -64,7 +66,7 @@ pub enum NodeError {
 pub struct Node {
     cfg: Config,
     client: AsyncClient,
-    card: Option<Arc<dyn CardBackend>>,
+    cards: Arc<BTreeMap<CardId, Arc<dyn CardBackend>>>,
     frontend: Arc<dyn UimFrontend>,
     sessions: Arc<Mutex<HashMap<SessionId, SessionInfo>>>,
     offers: Arc<Mutex<HashMap<String, OfferInfo>>>,
@@ -73,10 +75,20 @@ pub struct Node {
     seq: Arc<AtomicU64>,
 }
 
+fn spec_from_info(card_id: &str, info: &CardInfo) -> CardSpec {
+    CardSpec {
+        card_id: card_id.to_string(),
+        slot: info.slot,
+        aid: info.aid.clone(),
+        atr: info.atr.clone(),
+        channel: info.channel,
+    }
+}
+
 impl Node {
     pub fn new(
         cfg: Config,
-        card: Option<Arc<dyn CardBackend>>,
+        cards: BTreeMap<CardId, Arc<dyn CardBackend>>,
         frontend: Arc<dyn UimFrontend>,
     ) -> Result<Self, NodeError> {
         let mut options = MqttOptions::new(cfg.node_id.clone(), &cfg.broker_host, cfg.broker_port);
@@ -95,7 +107,7 @@ impl Node {
         Ok(Self {
             cfg,
             client,
-            card,
+            cards: Arc::new(cards),
             frontend,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             offers: Arc::new(Mutex::new(HashMap::new())),
@@ -110,7 +122,9 @@ impl Node {
         NodeControl {
             cfg: self.cfg.clone(),
             client: self.client.clone(),
+            cards: self.cards.clone(),
             sessions: self.sessions.clone(),
+            offers: self.offers.clone(),
             seq: self.seq.clone(),
         }
     }
@@ -126,6 +140,14 @@ impl Node {
             .iter()
             .map(|(id, info)| (id.clone(), info.clone()))
             .collect()
+    }
+
+    pub async fn local_cards(&self) -> Vec<CardSpec> {
+        let mut specs = Vec::new();
+        for (id, card) in self.cards.iter() {
+            specs.push(spec_from_info(id, &card.info().await));
+        }
+        specs
     }
 
     async fn subscribe_topics(&self) -> Result<(), NodeError> {
@@ -148,7 +170,7 @@ impl Node {
         self.subscribe_topics().await?;
 
         let mut capabilities = self.frontend.capabilities();
-        if self.card.is_some() && !capabilities.contains(&Capability::CardProvider) {
+        if !self.cards.is_empty() && !capabilities.contains(&Capability::CardProvider) {
             capabilities.push(Capability::CardProvider);
         }
         if !capabilities.contains(&Capability::UimConsumer)
@@ -156,20 +178,22 @@ impl Node {
         {
             capabilities.push(Capability::UimConsumer);
         }
-        let info = match &self.card {
-            Some(card) => Some(card.info().await),
-            None => None,
-        };
+        let mut card_specs = Vec::new();
+        for (id, card) in self.cards.iter() {
+            card_specs.push(spec_from_info(id, &card.info().await));
+        }
         let announce = Payload::Announce {
             capabilities,
-            atr: info.as_ref().and_then(|info| info.atr.clone()),
-            aid: info.as_ref().map(|info| info.aid.clone()),
-            channel: info.as_ref().map(|info| info.channel),
+            cards: card_specs.clone(),
         };
         let announce_topic = bridge_mqtt_protocol::topic::announce_topic();
         self.publish(announce_topic, announce.clone(), BROADCAST, true)
             .await?;
-        log::info!("node {} announced", self.cfg.node_id);
+        log::info!(
+            "node {} announced {} card(s)",
+            self.cfg.node_id,
+            card_specs.len()
+        );
 
         let refresher = self.clone();
         let refresh_payload = announce.clone();
@@ -226,6 +250,16 @@ impl Node {
         self.publish(&topic, payload, to, false).await
     }
 
+    async fn card_for_session(&self, session_id: &str) -> Option<Arc<dyn CardBackend>> {
+        let card_id = self
+            .sessions
+            .lock()
+            .await
+            .get(session_id)
+            .and_then(|session| session.card_id.clone())?;
+        self.cards.get(&card_id).cloned()
+    }
+
     pub(crate) async fn handle_publish(&self, topic: &str, bytes: &[u8]) {
         let text = String::from_utf8_lossy(bytes);
         let envelope = match bridge_mqtt_protocol::from_json(&text) {
@@ -243,33 +277,43 @@ impl Node {
         }
 
         match &envelope.payload {
-            Payload::Announce {
-                capabilities,
-                atr,
-                aid,
-                channel,
-            } => {
-                let _ = (capabilities, atr, aid, channel);
-                let info = CardInfo {
-                    slot: 0,
-                    aid: aid.clone().unwrap_or_default(),
-                    atr: atr.clone(),
-                    channel: channel.unwrap_or(0),
-                };
-                self.frontend.on_peer(&envelope.from, &info).await;
+            Payload::Announce { cards, .. } => {
+                for spec in cards {
+                    let info = CardInfo {
+                        slot: spec.slot,
+                        aid: spec.aid.clone(),
+                        atr: spec.atr.clone(),
+                        channel: spec.channel,
+                    };
+                    self.frontend.on_peer(&envelope.from, &info).await;
+                }
             }
-            Payload::Discover { request_id, needs } => {
-                if self.card.is_some()
-                    && needs.contains(&Capability::CardProvider)
-                    && envelope.from != self.cfg.node_id
-                {
-                    let info = self.card.as_ref().unwrap().info().await;
+            Payload::Discover {
+                request_id,
+                needs,
+                card_id,
+                aid,
+            } => {
+                if !needs.contains(&Capability::CardProvider) || envelope.from == self.cfg.node_id {
+                    return;
+                }
+                for (id, card) in self.cards.iter() {
+                    if card_id.as_ref().is_some_and(|wanted| wanted != id) {
+                        continue;
+                    }
+                    let info = card.info().await;
+                    if aid
+                        .as_ref()
+                        .is_some_and(|wanted| !wanted.is_empty() && wanted != &info.aid)
+                    {
+                        continue;
+                    }
+                    let spec = spec_from_info(id, &info);
                     let offer = Payload::Offer {
                         request_id: request_id.clone(),
                         offer_id: random_id(),
-                        slot: info.slot,
-                        aid: info.aid.clone(),
-                        atr: info.atr.clone(),
+                        card_id: id.clone(),
+                        spec,
                     };
                     if let Err(err) = self.send_to(&envelope.from, offer).await {
                         log::warn!("offer failed: {err}");
@@ -279,66 +323,72 @@ impl Node {
             Payload::Offer {
                 request_id,
                 offer_id,
-                slot,
-                aid,
-                atr,
+                card_id,
+                spec,
             } => {
-                let info = CardInfo {
-                    slot: *slot,
-                    aid: aid.clone(),
-                    atr: atr.clone(),
-                    channel: 0,
-                };
                 self.offers.lock().await.insert(
                     offer_id.clone(),
                     OfferInfo {
                         request_id: request_id.clone(),
                         offer_id: offer_id.clone(),
                         peer: envelope.from.clone(),
-                        info: info.clone(),
+                        card_id: card_id.clone(),
+                        spec: spec.clone(),
                     },
                 );
+                let info = CardInfo {
+                    slot: spec.slot,
+                    aid: spec.aid.clone(),
+                    atr: spec.atr.clone(),
+                    channel: spec.channel,
+                };
                 self.frontend.on_peer(&envelope.from, &info).await;
             }
-            Payload::SessionOpen { session_id, .. } => {
-                if let Some(card) = &self.card {
-                    let info = card.info().await;
-                    self.sessions.lock().await.insert(
-                        session_id.clone(),
-                        SessionInfo {
-                            peer: envelope.from.clone(),
-                            state: SessionState::Active,
-                        },
-                    );
-                    let accept = Payload::SessionAccept {
-                        session_id: session_id.clone(),
-                        channel: info.channel,
-                        atr: info.atr.clone(),
-                    };
-                    if let Err(err) = self.send_to(&envelope.from, accept).await {
-                        log::warn!("session accept failed: {err}");
-                    }
-                } else {
+            Payload::SessionOpen {
+                session_id,
+                card_id,
+                ..
+            } => {
+                let Some(card) = self.cards.get(card_id).cloned() else {
                     let reject = Payload::SessionReject {
                         session_id: session_id.clone(),
-                        reason: "no card backend".into(),
+                        reason: format!("card {card_id} not found"),
                     };
                     let _ = self.send_to(&envelope.from, reject).await;
+                    return;
+                };
+                let info = card.info().await;
+                self.sessions.lock().await.insert(
+                    session_id.clone(),
+                    SessionInfo {
+                        peer: envelope.from.clone(),
+                        card_id: Some(card_id.clone()),
+                        state: SessionState::Active,
+                    },
+                );
+                let accept = Payload::SessionAccept {
+                    session_id: session_id.clone(),
+                    card_id: card_id.clone(),
+                    spec: spec_from_info(card_id, &info),
+                };
+                if let Err(err) = self.send_to(&envelope.from, accept).await {
+                    log::warn!("session accept failed: {err}");
                 }
             }
             Payload::SessionAccept {
                 session_id,
-                channel,
-                atr,
+                card_id,
+                spec,
             } => {
                 if let Some(session) = self.sessions.lock().await.get_mut(session_id) {
                     session.state = SessionState::Active;
+                    session.card_id = Some(card_id.clone());
                 }
                 let info = CardInfo {
-                    slot: 0,
-                    aid: String::new(),
-                    atr: atr.clone(),
-                    channel: *channel,
+                    slot: spec.slot,
+                    aid: spec.aid.clone(),
+                    atr: spec.atr.clone(),
+                    channel: spec.channel,
                 };
                 self.frontend.on_session_ready(session_id, &info).await;
             }
@@ -357,7 +407,7 @@ impl Node {
                     .await
                     .get(session_id)
                     .map(|session| session.peer.clone());
-                let Some(peer) = peer else {
+                let Some(_peer) = peer else {
                     let response = Payload::ApduResp {
                         session_id: session_id.clone(),
                         seq: *seq,
@@ -367,8 +417,7 @@ impl Node {
                     let _ = self.send_to(&envelope.from, response).await;
                     return;
                 };
-                let _ = peer;
-                let card = self.card.clone();
+                let card = self.card_for_session(session_id).await;
                 let node = self.clone();
                 let session_id = session_id.clone();
                 let seq = *seq;
@@ -402,7 +451,7 @@ impl Node {
                             session_id: session_id.clone(),
                             seq,
                             response: String::new(),
-                            error: Some("no card backend".into()),
+                            error: Some("card not found".into()),
                         },
                     };
                     if let Err(err) = node.send_to(&from, response).await {
@@ -431,9 +480,10 @@ impl Node {
                 seq,
                 action,
             } => {
-                let result = match &self.card {
+                let card = self.card_for_session(session_id).await;
+                let result = match card {
                     Some(card) => card.control(action.clone()).await,
-                    None => Err("no card backend".into()),
+                    None => Err("card not found".into()),
                 };
                 self.frontend.on_event(session_id, action.clone()).await;
                 let response = Payload::ControlResp {
@@ -485,7 +535,9 @@ impl Node {
 pub struct NodeControl {
     cfg: Config,
     client: AsyncClient,
+    cards: Arc<BTreeMap<CardId, Arc<dyn CardBackend>>>,
     sessions: Arc<Mutex<HashMap<SessionId, SessionInfo>>>,
+    offers: Arc<Mutex<HashMap<String, OfferInfo>>>,
     seq: Arc<AtomicU64>,
 }
 
@@ -503,8 +555,20 @@ impl NodeControl {
         self.seq.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    /// Broadcast a discovery request; match the returned request_id to offers.
-    pub async fn discover(&self) -> Result<String, NodeError> {
+    pub async fn local_cards(&self) -> Vec<CardSpec> {
+        let mut specs = Vec::new();
+        for (id, card) in self.cards.iter() {
+            specs.push(spec_from_info(id, &card.info().await));
+        }
+        specs
+    }
+
+    /// Broadcast a discovery request; optionally filter by card id or AID.
+    pub async fn discover(
+        &self,
+        card_id: Option<&str>,
+        aid: Option<&str>,
+    ) -> Result<String, NodeError> {
         let request_id = random_id();
         let envelope = Envelope::new(
             &self.cfg.node_id,
@@ -512,6 +576,8 @@ impl NodeControl {
             Payload::Discover {
                 request_id: request_id.clone(),
                 needs: vec![Capability::CardProvider],
+                card_id: card_id.map(str::to_string),
+                aid: aid.map(str::to_string),
             },
         );
         self.client
@@ -525,20 +591,29 @@ impl NodeControl {
         Ok(request_id)
     }
 
-    pub async fn open_session(&self, peer: &str, offer_id: &str) -> Result<SessionId, NodeError> {
+    pub async fn open_session(&self, offer_id: &str) -> Result<SessionId, NodeError> {
+        let offer = self
+            .offers
+            .lock()
+            .await
+            .get(offer_id)
+            .cloned()
+            .ok_or_else(|| NodeError::Other(format!("unknown offer {offer_id}")))?;
         let session_id = random_id();
         self.sessions.lock().await.insert(
             session_id.clone(),
             SessionInfo {
-                peer: peer.to_string(),
+                peer: offer.peer.clone(),
+                card_id: Some(offer.card_id.clone()),
                 state: SessionState::Offered,
             },
         );
         self.send(
-            peer,
+            &offer.peer,
             Payload::SessionOpen {
-                request_id: String::new(),
+                request_id: offer.request_id,
                 offer_id: offer_id.to_string(),
+                card_id: offer.card_id,
                 session_id: session_id.clone(),
             },
         )

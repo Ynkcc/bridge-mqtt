@@ -36,7 +36,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    println!("commands: discover | offers | sessions | open <peer> [offer] | apdu <session> <hex> | ctrl <session> <action> | close <session> | quit");
+    println!("commands: cards | discover [card_id|-) [aid|-] | offers | sessions | open <offer_id> | apdu <session> <hex> | ctrl <session> <action> | close <session> | quit");
     let mut stdin = tokio::io::stdin();
     let mut buffer = [0_u8; 4096];
     loop {

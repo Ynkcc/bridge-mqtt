@@ -1,5 +1,5 @@
-//! Wire messages. Every message is an authenticated envelope; roles are never
-//! encoded in the node itself, only capabilities and the current session.
+//! Wire messages. Roles are never encoded in the node itself, only
+//! capabilities and the current card-bound session.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,12 +18,13 @@ pub fn random_id() -> String {
 
 pub type NodeId = String;
 pub type SessionId = String;
+pub type CardId = String;
 pub const BROADCAST: &str = "*";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Capability {
-    /// This node can access a physical USIM (slot is chosen at runtime).
+    /// This node can access one or more physical USIMs.
     CardProvider,
     /// This node needs a card and can drive an AIDL/HIDL UIM frontend.
     UimConsumer,
@@ -43,40 +44,51 @@ pub enum ControlAction {
     Status,
 }
 
+/// Description of one card offered by a node.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardSpec {
+    /// Stable per-node card identifier, used to bind sessions.
+    pub card_id: CardId,
+    pub slot: i32,
+    pub aid: String,
+    pub atr: Option<String>,
+    pub channel: i32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Payload {
-    /// Retained liveness/capability announcement.
+    /// Retained liveness/capability announcement, including every local card.
     Announce {
         capabilities: Vec<Capability>,
-        /// Hex ATR when this node currently has a usable card.
-        atr: Option<String>,
-        aid: Option<String>,
-        channel: Option<i32>,
+        #[serde(default)]
+        cards: Vec<CardSpec>,
     },
-    /// Ask the deployment for a card with the given properties.
+    /// Ask the deployment for a card; filters are optional.
     Discover {
         request_id: String,
         needs: Vec<Capability>,
+        card_id: Option<CardId>,
+        aid: Option<String>,
     },
-    /// A provider offers a concrete card for a discovery request.
+    /// A provider offers one concrete card for a discovery request.
     Offer {
         request_id: String,
         offer_id: String,
-        slot: i32,
-        aid: String,
-        atr: Option<String>,
+        card_id: CardId,
+        spec: CardSpec,
     },
-    /// Consumer binds an offer into a session.
+    /// Consumer binds one offered card into a session.
     SessionOpen {
         request_id: String,
         offer_id: String,
+        card_id: CardId,
         session_id: SessionId,
     },
     SessionAccept {
         session_id: SessionId,
-        channel: i32,
-        atr: Option<String>,
+        card_id: CardId,
+        spec: CardSpec,
     },
     SessionReject {
         session_id: SessionId,
@@ -177,6 +189,8 @@ mod tests {
             Payload::Discover {
                 request_id: "r1".into(),
                 needs: vec![Capability::CardProvider],
+                card_id: None,
+                aid: None,
             },
         );
         let json = to_json(&envelope).unwrap();

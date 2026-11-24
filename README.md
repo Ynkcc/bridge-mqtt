@@ -10,6 +10,9 @@
   broker 账号 + TLS 承担。topic 固定为
   `bridge/v1/announce`、`bridge/v1/broadcast`、`bridge/v1/node/{id}/in`，
   回复直接按 `node_id` 寻址。
+- **按卡请求**：一个节点可通过 `[[cards]]` 提供多张卡，每张卡有独立 `card_id`。
+  `Discover` 可按 `card_id` / `aid` 过滤；提供者每张匹配的卡回一个 `Offer`；
+  `SessionOpen` 绑定具体 `card_id`，后续 APDU/控制消息按会话路由到该卡的后端。
 - **会话**：`Discover → Offer → SessionOpen → SessionAccept` 建链，
   `ApduReq/Resp` 与 `ControlReq/Resp` 带 `session_id + seq`，QoS 1 投递，
   接收端按消息 id 去重；`SessionClose` 释放。
@@ -40,35 +43,36 @@ cargo build --release
 # 主进程（无 stdin，适合 nohup）
 nohup ./target/release/bridge-mqtt --config apps/bridge-mqtt/config.toml \
   > bridge.log 2>&1 &
-# 控制端（单独进程，通过 MQTT 协议操作）
-./target/release/bridge-mqtt-cli --config apps/bridge-mqtt/config.toml discover
-./target/release/bridge-mqtt-cli --config apps/bridge-mqtt/config.toml offers
-./target/release/bridge-mqtt-cli --config apps/bridge-mqtt/config.toml open <peer> <offer_id>
-./target/release/bridge-mqtt-cli --config apps/bridge-mqtt/config.toml apdu <session> <hex>
+# 控制端（单独进程，只连接主进程的本地 socket）
+./target/release/bridge-mqtt-cli discover lmi-usim   # 按 card_id 发现
+./target/release/bridge-mqtt-cli offers
+./target/release/bridge-mqtt-cli open <offer_id>
+./target/release/bridge-mqtt-cli apdu <session> <hex>
 # 不带命令则进入交互模式
-./target/release/bridge-mqtt-cli --config apps/bridge-mqtt/config.toml
+./target/release/bridge-mqtt-cli
 ```
 
 CLI 只连接主进程的本地 Unix socket（`control_socket`），本身不连 MQTT、不参与协议；
 所有 MQTT 操作都由主进程用自身的会话状态执行。因此多次 CLI 调用之间会话仍然有效。
 CLI 默认 socket 为 `/tmp/bridge-mqtt.sock`，可用 `--socket` 覆盖（需与主进程配置一致）。
 
-每个节点复制 `apps/bridge-mqtt/config.toml`，改 `node_id`、capabilities 和卡配置。
+每个节点复制 `apps/bridge-mqtt/config.toml`，改 `node_id`、capabilities 和 `[[cards]]`。
 
-**卡提供者**：`capabilities = ["card_provider", "controller"]` + `[card]`
-（`kind = "qmi"` 用 `rm-qmi`，`kind = "mock"` 为内存卡）。
-**卡消费者**：`capabilities = ["uim_consumer", "controller"]`，不配 `[card]`，
+**卡提供者**：`capabilities = ["card_provider", "controller"]` + 一个或多个 `[[cards]]`
+（`kind = "qmi"` 用 `rm-qmi`，`kind = "mock"` 为内存卡），每个 `id` 即协议里的 `card_id`。
+**卡消费者**：`capabilities = ["uim_consumer", "controller"]`，不配 `[[cards]]`，
 `auto_bind = true` 会自动发现并建立会话。
 
 ## 控制台命令
 
 | 命令 | 说明 |
 | --- | --- |
-| `discover` | 广播发现请求 |
-| `offers` | 查看收到的卡 offer |
-| `open <peer> [offer_id]` | 与指定节点建立会话 |
-| `sessions` | 查看主进程的会话 |
-| `apdu <session> <hex>` | 通过主进程的会话发 APDU |
+| `cards` | 查看本节点提供的卡 |
+| `discover [card_id|-] [aid|-]` | 按 card_id / AID 过滤广播（`-` 不过滤） |
+| `offers` | 查看收到的卡 offer（含 card_id） |
+| `sessions` | 查看主进程的会话及绑定卡 |
+| `open <offer_id>` | 绑定到该 offer 的卡 |
+| `apdu <session> <hex>` | 向会话绑定的卡发 APDU |
 | `ctrl <session> <action>` | reset/power_on/power_off/connect/disconnect/atr/status |
 | `close <session> [reason]` | 关闭会话 |
 | `quit` | 退出 |
