@@ -3,9 +3,12 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use bridge_mqtt_node::{CardBackend, Config, MockCardBackend, Node, NodeControl, RmQmiCardBackend};
+use bridge_mqtt_node::{
+    CardBackend, Config, MockCardBackend, Node, NodeControl, OfferInfo, RmQmiCardBackend,
+    SessionState,
+};
 use bridge_mqtt_protocol::{
     validate_node_id, Capability, CardId, ControlAction, TopicError, Topics, DEFAULT_PREFIX,
 };
@@ -77,12 +80,16 @@ impl FrontendConfig {
     pub fn to_uim_config(
         &self,
     ) -> Result<uim_frontend_common::FrontendConfig, String> {
-        use uim_frontend_common::{FrontendConfig as UimFrontendConfig, DEFAULT_ATR};
+        use uim_frontend_common::FrontendConfig as UimFrontendConfig;
 
+        // Leave ATR empty when not explicitly configured: on_session_ready
+        // then uses the real ATR from the provider's CardInfo. Falling back to
+        // DEFAULT_ATR here would override it and make the modem initialise a
+        // different card than the one actually bridged.
         let atr = match self.atr.as_deref() {
             Some(value) if !value.is_empty() => hex::decode(value)
                 .map_err(|err| format!("bad frontend ATR: {err}"))?,
-            _ => DEFAULT_ATR.to_vec(),
+            _ => Vec::new(),
         };
         let mut config = UimFrontendConfig {
             slot: self.slot,
@@ -228,6 +235,63 @@ impl Cli {
         Self { node, control }
     }
 
+    async fn wait_sessions_empty(&self, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.control.sessions().await.is_empty() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err("sessions did not close in time".into());
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    async fn wait_offer(
+        &self,
+        request_id: &str,
+        card_id: &str,
+        timeout: Duration,
+    ) -> Result<OfferInfo, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(offer) = self
+                .control
+                .offers()
+                .await
+                .into_iter()
+                .find(|offer| offer.request_id == request_id && offer.card_id == card_id)
+            {
+                return Ok(offer);
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("no offer for {card_id} from this discovery"));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    async fn wait_session_active(&self, session: &str, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let state = self
+                .control
+                .sessions()
+                .await
+                .into_iter()
+                .find(|(id, _)| id == session)
+                .map(|(_, info)| info.state);
+            if state == Some(SessionState::Active) {
+                return Ok(());
+            }
+            if state.is_none() || Instant::now() >= deadline {
+                return Err(format!("session {session} was not accepted"));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
     /// Execute one command and return its output as text.
     pub async fn execute(&self, line: &str) -> Result<String, String> {
         let mut out = String::new();
@@ -322,8 +386,9 @@ impl Cli {
                     .map_err(|e| e.to_string())?;
             }
             "select" => {
-                // One CLI operation for four-card/two-standby: drop whatever
-                // this phone is using, then bind the requested physical card.
+                // One CLI operation for two-standby: wait until the old card is
+                // really removed, then bind only an offer from this discovery
+                // and require SessionAccept before reporting success.
                 let card_id = parts.next().ok_or("usage: select <card_id>")?;
                 let sessions: Vec<String> = self
                     .control
@@ -338,24 +403,27 @@ impl Cli {
                         .await
                         .map_err(|e| e.to_string())?;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                self.control
+                self.wait_sessions_empty(Duration::from_secs(8)).await?;
+                let request_id = self
+                    .control
                     .discover(Some(card_id), None)
                     .await
                     .map_err(|e| e.to_string())?;
-                tokio::time::sleep(std::time::Duration::from_millis(800)).await;
                 let offer = self
-                    .control
-                    .offers()
-                    .await
-                    .into_iter()
-                    .find(|offer| offer.card_id == card_id)
-                    .ok_or_else(|| format!("no offer for {card_id}"))?;
+                    .wait_offer(&request_id, card_id, Duration::from_secs(12))
+                    .await?;
                 let session = self
                     .control
                     .open_session(&offer.offer_id)
                     .await
                     .map_err(|e| e.to_string())?;
+                if let Err(err) = self
+                    .wait_session_active(&session, Duration::from_secs(12))
+                    .await
+                {
+                    let _ = self.control.close(&session, "select failed").await;
+                    return Err(err);
+                }
                 let _ = writeln!(out, "selected {card_id} session {session}");
             }
             "local" => {
@@ -372,6 +440,7 @@ impl Cli {
                         .await
                         .map_err(|e| e.to_string())?;
                 }
+                self.wait_sessions_empty(Duration::from_secs(8)).await?;
                 let _ = writeln!(out, "local card selected");
             }
             "help" => {

@@ -203,6 +203,14 @@ impl UimBridgeFrontend {
                 return;
             }
         };
+        log::info!(
+            "APDU_TRACE HAL_IND instance={:?} slot={} session={} seq={} apdu={}",
+            self.cfg.instance,
+            self.cfg.slot,
+            session,
+            seq,
+            hex::encode(&job.command).to_uppercase()
+        );
 
         // Register the waiter before checking for an early reply: the response
         // can arrive while the publish call is still returning. Lock pending
@@ -211,6 +219,12 @@ impl UimBridgeFrontend {
         {
             let mut pending = self.shared.pending.lock().await;
             if let Some(response) = self.shared.early.lock().await.remove(&seq) {
+                log::info!(
+                    "APDU_TRACE HAL_RESP session={} seq={} status=0 early=true resp={}",
+                    session,
+                    seq,
+                    hex::encode(&response).to_uppercase()
+                );
                 self.send_apdu_response(0, response);
                 return;
             }
@@ -220,17 +234,28 @@ impl UimBridgeFrontend {
         self.shared.pending.lock().await.remove(&seq);
 
         match outcome {
-            Ok(Ok(Ok(response))) => self.send_apdu_response(0, response),
+            Ok(Ok(Ok(response))) => {
+                log::info!(
+                    "APDU_TRACE HAL_RESP session={} seq={} status=0 resp={}",
+                    session,
+                    seq,
+                    hex::encode(&response).to_uppercase()
+                );
+                self.send_apdu_response(0, response)
+            }
             Ok(Ok(Err(err))) => {
                 log::warn!("APDU {seq} failed on provider: {err}");
+                log::info!("APDU_TRACE HAL_RESP session={} seq={} status=1 err={}", session, seq, err);
                 self.send_apdu_response(1, Vec::new());
             }
             Ok(Err(_)) => {
                 log::warn!("APDU {seq} response channel closed");
+                log::info!("APDU_TRACE HAL_RESP session={} seq={} status=1 err=channel-closed", session, seq);
                 self.send_apdu_response(1, Vec::new());
             }
             Err(_) => {
                 log::warn!("APDU {seq} timed out after {:?}", self.cfg.apdu_timeout);
+                log::info!("APDU_TRACE HAL_RESP session={} seq={} status=1 err=timeout", session, seq);
                 self.send_apdu_response(1, Vec::new());
             }
         }

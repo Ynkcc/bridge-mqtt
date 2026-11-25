@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bridge_mqtt_protocol::{
     from_json, random_id, to_json, validate_node_id, Capability, CardId, CardSpec, ControlAction,
@@ -215,6 +215,7 @@ impl Node {
         let eventloop = guard
             .as_mut()
             .ok_or_else(|| NodeError::Other("event loop already started".into()))?;
+        let mut last_conn_err: Option<(String, Instant)> = None;
         loop {
             match eventloop.poll().await {
                 Ok(Event::Incoming(Incoming::Publish(publish))) => {
@@ -236,7 +237,20 @@ impl Node {
                 }
                 Ok(_) => {}
                 Err(err) => {
-                    log::warn!("MQTT connection event: {err}");
+                    // A dead cellular link can emit the same error every second.
+                    // Keep the retry cadence but avoid flooding the log.
+                    let text = err.to_string();
+                    let now = Instant::now();
+                    let loggable = match &last_conn_err {
+                        Some((prev, at)) => {
+                            prev != &text || now.duration_since(*at) >= Duration::from_secs(10)
+                        }
+                        None => true,
+                    };
+                    if loggable {
+                        log::warn!("MQTT connection event: {text}");
+                        last_conn_err = Some((text, now));
+                    }
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             }
@@ -454,6 +468,18 @@ impl Node {
                 let seq = *seq;
                 let apdu_hex = apdu.clone();
                 let from = envelope.from.clone();
+                let eid = envelope.id.clone();
+                let ets = envelope.ts;
+                log::info!(
+                    "APDU_TRACE MQTT_REQ_RX node={} from={} session={} seq={} eid={} ets={} apdu={}",
+                    node.cfg.node_id,
+                    from,
+                    session_id,
+                    seq,
+                    eid,
+                    ets,
+                    apdu_hex
+                );
                 tokio::spawn(async move {
                     let response = match card {
                         Some(card) => match hex::decode(&apdu_hex) {
@@ -485,8 +511,19 @@ impl Node {
                             error: Some("card not found".into()),
                         },
                     };
-                    if let Err(err) = node.send_to(&from, response).await {
-                        log::warn!("APDU response publish failed: {err}");
+                    match node.send_to(&from, response).await {
+                        Ok(resp_env) => log::info!(
+                            "APDU_TRACE MQTT_RESP_TX node={} to={} session={} seq={} eid={} ets={} resp_eid={} resp_ets={}",
+                            node.cfg.node_id,
+                            resp_env.to,
+                            session_id,
+                            seq,
+                            eid,
+                            ets,
+                            resp_env.id,
+                            resp_env.ts
+                        ),
+                        Err(err) => log::warn!("APDU response publish failed: {err}"),
                     }
                 });
             }
@@ -495,20 +532,33 @@ impl Node {
                 seq,
                 response,
                 error,
-            } => match error {
-                Some(err) => {
-                    log::warn!("APDU {session_id}/{seq} failed: {err}");
-                    self.frontend.on_apdu_error(session_id, *seq, err).await;
-                }
-                None => match hex::decode(response) {
-                    Ok(bytes) => {
-                        self.frontend
-                            .on_apdu_response(session_id, *seq, &bytes)
-                            .await
+            } => {
+                log::info!(
+                    "APDU_TRACE MQTT_RESP_RX node={} from={} session={} seq={} eid={} ets={} resp={} err={:?}",
+                    self.cfg.node_id,
+                    envelope.from,
+                    session_id,
+                    seq,
+                    envelope.id,
+                    envelope.ts,
+                    response,
+                    error
+                );
+                match error {
+                    Some(err) => {
+                        log::warn!("APDU {session_id}/{seq} failed: {err}");
+                        self.frontend.on_apdu_error(session_id, *seq, err).await;
                     }
-                    Err(err) => log::warn!("bad APDU response hex: {err}"),
-                },
-            },
+                    None => match hex::decode(response) {
+                        Ok(bytes) => {
+                            self.frontend
+                                .on_apdu_response(session_id, *seq, &bytes)
+                                .await
+                        }
+                        Err(err) => log::warn!("bad APDU response hex: {err}"),
+                    },
+                }
+            }
             Payload::ControlReq {
                 session_id,
                 seq,
@@ -686,15 +736,26 @@ impl NodeControl {
     pub async fn apdu(&self, session_id: &str, apdu: &[u8]) -> Result<u64, NodeError> {
         let peer = self.session_peer(session_id).await?;
         let seq = self.next_seq();
-        self.send(
-            &peer,
-            Payload::ApduReq {
-                session_id: session_id.to_string(),
-                seq,
-                apdu: apdu.iter().map(|byte| format!("{byte:02X}")).collect(),
-            },
-        )
-        .await?;
+        let envelope = self
+            .send(
+                &peer,
+                Payload::ApduReq {
+                    session_id: session_id.to_string(),
+                    seq,
+                    apdu: apdu.iter().map(|byte| format!("{byte:02X}")).collect(),
+                },
+            )
+            .await?;
+        log::info!(
+            "APDU_TRACE MQTT_REQ_TX node={} to={} session={} seq={} eid={} ets={} apdu={}",
+            self.cfg.node_id,
+            envelope.to,
+            session_id,
+            seq,
+            envelope.id,
+            envelope.ts,
+            hex::encode(apdu).to_uppercase()
+        );
         Ok(seq)
     }
 

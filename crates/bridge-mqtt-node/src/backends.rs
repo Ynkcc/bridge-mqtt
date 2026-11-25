@@ -161,13 +161,39 @@ impl CardBackend for RmQmiCardBackend {
             return Err("empty APDU".into());
         }
         let mut command = apdu.to_vec();
-        // Only derive logical-channel bits when using an auxiliary channel.
-        if self.info.channel != 0 {
-            command[0] = (command[0] & 0xFC) | (self.info.channel as u8 & 0x03);
+        // Use the single auxiliary channel opened at startup. The low CLA bits
+        // are not a reliable channel indicator (e.g. A0/80 are valid CLA
+        // values), so do not derive the QMI channel from them.
+        let qmi_channel = self.info.channel as u8;
+        if qmi_channel != 0 {
+            command[0] = (command[0] & 0xFC) | (qmi_channel & 0x03);
         }
         let mut client = self.client.lock().map_err(|err| err.to_string())?;
-        block_on(client.transmit(self.info.slot as u8, self.info.channel as u8, &command))
-            .map_err(|err| err.to_string())
+        log::info!(
+            "APDU_TRACE QMI_TX slot={} qmi_ch={} aid={} orig={} cmd={}",
+            self.info.slot,
+            qmi_channel,
+            self.info.aid,
+            hex::encode(apdu).to_uppercase(),
+            hex::encode(&command).to_uppercase()
+        );
+        let result = block_on(client.transmit(self.info.slot as u8, qmi_channel, &command))
+            .map_err(|err| err.to_string());
+        match &result {
+            Ok(data) => log::info!(
+                "APDU_TRACE QMI_RX slot={} qmi_ch={} ok=true resp={}",
+                self.info.slot,
+                qmi_channel,
+                hex::encode(data).to_uppercase()
+            ),
+            Err(err) => log::info!(
+                "APDU_TRACE QMI_RX slot={} qmi_ch={} ok=false err={}",
+                self.info.slot,
+                qmi_channel,
+                err
+            ),
+        }
+        result
     }
 
     async fn control(&self, action: ControlAction) -> Result<(), String> {
