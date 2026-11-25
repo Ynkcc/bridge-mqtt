@@ -12,14 +12,15 @@ use crate::frontend::UimBridgeFrontend;
 /// `NodeControl` returned by `Node::new`.
 #[derive(Clone)]
 pub struct DeferredFrontend {
-    inner: OnceCell<Arc<UimBridgeFrontend>>,
+    // Shared across clones: Node keeps one clone before attach() runs.
+    inner: Arc<OnceCell<Arc<UimBridgeFrontend>>>,
     capabilities: Vec<Capability>,
 }
 
 impl DeferredFrontend {
     pub fn new(capabilities: Vec<Capability>) -> Self {
         Self {
-            inner: OnceCell::new(),
+            inner: Arc::new(OnceCell::new()),
             capabilities,
         }
     }

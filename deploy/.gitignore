@@ -1,0 +1,4 @@
+*
+!.gitignore
+!consumer_example.toml
+!provider_example.toml
