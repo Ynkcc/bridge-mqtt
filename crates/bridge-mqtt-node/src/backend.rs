@@ -37,6 +37,10 @@ pub trait UimFrontend: Send + Sync {
 
     async fn on_apdu_response(&self, _session_id: &str, _seq: u64, _response: &[u8]) {}
 
+    /// The card backend could not execute an APDU. Frontends should fail the
+    /// outstanding request immediately instead of waiting for their own timeout.
+    async fn on_apdu_error(&self, _session_id: &str, _seq: u64, _error: &str) {}
+
     async fn on_event(&self, _session_id: &str, _action: ControlAction) {}
 
     async fn on_session_closed(&self, _session_id: &str, _reason: &str) {}

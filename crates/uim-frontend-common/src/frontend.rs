@@ -1,10 +1,10 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use bridge_mqtt_node::{CardInfo, NodeControl, UimFrontend};
+use bridge_mqtt_node::{CardInfo, NodeControl, SessionState, UimFrontend};
 use bridge_mqtt_protocol::{Capability, ControlAction};
 use tokio::sync::{mpsc, oneshot, Mutex, Notify, OnceCell};
 
@@ -27,10 +27,9 @@ struct ApduJob {
 struct Shared {
     session: Mutex<Option<String>>,
     atr: StdMutex<Vec<u8>>,
-    pending: Mutex<HashMap<u64, oneshot::Sender<Vec<u8>>>>,
+    pending: Mutex<HashMap<u64, oneshot::Sender<Result<Vec<u8>, String>>>>,
     early: Mutex<HashMap<u64, Vec<u8>>>,
     last_activity: StdMutex<Instant>,
-    retries: AtomicU32,
     waiting_radio: AtomicBool,
     binding: AtomicBool,
     binding_since: Mutex<Instant>,
@@ -65,7 +64,6 @@ impl UimBridgeFrontend {
             pending: Mutex::new(HashMap::new()),
             early: Mutex::new(HashMap::new()),
             last_activity: StdMutex::new(Instant::now()),
-            retries: AtomicU32::new(0),
             waiting_radio: AtomicBool::new(false),
             binding: AtomicBool::new(false),
             binding_since: Mutex::new(Instant::now()),
@@ -126,7 +124,6 @@ impl UimBridgeFrontend {
 
     fn note_activity(&self) {
         *self.shared.last_activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-        self.shared.retries.store(0, Ordering::SeqCst);
     }
 
     async fn signal_loop(&self, mut signals: mpsc::UnboundedReceiver<FrontendSignal>) {
@@ -207,20 +204,27 @@ impl UimBridgeFrontend {
             }
         };
 
-        // The response can arrive before we finish publishing; keep early
-        // replies keyed by seq so no broker race is lost.
-        if let Some(response) = self.shared.early.lock().await.remove(&seq) {
-            self.send_apdu_response(0, response);
-            return;
-        }
-
+        // Register the waiter before checking for an early reply: the response
+        // can arrive while the publish call is still returning. Lock pending
+        // before early, matching on_apdu_response / on_apdu_error's order.
         let (tx, rx) = oneshot::channel();
-        self.shared.pending.lock().await.insert(seq, tx);
+        {
+            let mut pending = self.shared.pending.lock().await;
+            if let Some(response) = self.shared.early.lock().await.remove(&seq) {
+                self.send_apdu_response(0, response);
+                return;
+            }
+            pending.insert(seq, tx);
+        }
         let outcome = tokio::time::timeout(self.cfg.apdu_timeout, rx).await;
         self.shared.pending.lock().await.remove(&seq);
 
         match outcome {
-            Ok(Ok(response)) => self.send_apdu_response(0, response),
+            Ok(Ok(Ok(response))) => self.send_apdu_response(0, response),
+            Ok(Ok(Err(err))) => {
+                log::warn!("APDU {seq} failed on provider: {err}");
+                self.send_apdu_response(1, Vec::new());
+            }
             Ok(Err(_)) => {
                 log::warn!("APDU {seq} response channel closed");
                 self.send_apdu_response(1, Vec::new());
@@ -241,8 +245,14 @@ impl UimBridgeFrontend {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 continue;
             };
+            // An Offered session without SessionAccept is not usable; treating
+            // it as bound would leave auto-bind stuck after a provider restart.
             let has_session = self.shared.session.lock().await.is_some()
-                || !control.sessions().await.is_empty();
+                || control
+                    .sessions()
+                    .await
+                    .iter()
+                    .any(|(_, session)| session.state == SessionState::Active);
             if has_session {
                 tokio::time::sleep(self.cfg.bind_interval).await;
                 continue;
@@ -295,6 +305,10 @@ impl UimBridgeFrontend {
     }
 
     async fn watchdog_loop(&self) {
+        // A quiet modem is the healthy steady state after the virtual card has
+        // been initialized. Sending CONN_UNAVAILABLE on idle used to make the
+        // modem remove the card and tear down its PDN. Recovery of a missing
+        // session belongs to bind_loop, not to this idle timer.
         loop {
             tokio::time::sleep(self.cfg.watchdog).await;
             let idle = self
@@ -303,20 +317,31 @@ impl UimBridgeFrontend {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .elapsed();
-            if idle < self.cfg.watchdog {
-                continue;
+            let session = self.shared.session.lock().await.clone();
+            match session {
+                Some(session) => log::trace!("UIM idle for {idle:?}, keeping session {session}"),
+                None => log::debug!("no active UIM session for {idle:?}, waiting for auto-bind"),
             }
-            let retries = self.shared.retries.load(Ordering::SeqCst);
-            if retries >= 3 {
-                continue;
+        }
+    }
+
+    /// Complete an APDU by seq, whether the provider replied with data or an error.
+    async fn resolve_apdu(&self, seq: u64, result: Result<Vec<u8>, String>) {
+        if let Some(tx) = self.shared.pending.lock().await.remove(&seq) {
+            let _ = tx.send(result);
+            return;
+        }
+        let mut early = self.shared.early.lock().await;
+        if early.len() >= 256 {
+            early.clear();
+        }
+        match result {
+            Ok(response) => {
+                early.insert(seq, response);
             }
-            log::warn!("no UIM indication for {idle:?}, retry {}: reset connection", retries + 1);
-            self.send_event(UimEvent::simple(EventKind::ConnUnavailable));
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            let atr = self.shared.atr.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            self.send_event(UimEvent::conn_available(atr));
-            self.shared.retries.fetch_add(1, Ordering::SeqCst);
-            *self.shared.last_activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+            Err(_) => {
+                early.remove(&seq);
+            }
         }
     }
 }
@@ -355,15 +380,26 @@ impl UimFrontend for UimBridgeFrontend {
 
     async fn on_apdu_response(&self, _session_id: &str, seq: u64, response: &[u8]) {
         self.note_activity();
-        if let Some(tx) = self.shared.pending.lock().await.remove(&seq) {
-            let _ = tx.send(response.to_vec());
-            return;
+        self.resolve_apdu(seq, Ok(response.to_vec())).await;
+    }
+
+    async fn on_apdu_error(&self, session_id: &str, seq: u64, error: &str) {
+        log::warn!("APDU {seq} failed on the provider: {error}");
+        self.resolve_apdu(seq, Err(error.to_string())).await;
+        if error.contains("unknown session") {
+            // The provider restarted and no longer owns this session. Drop the
+            // local binding so bind_loop can discover a new offer; otherwise
+            // auto-bind would keep treating the dead session as usable.
+            let mut current = self.shared.session.lock().await;
+            if current.as_deref() == Some(session_id) {
+                current.take();
+                drop(current);
+                if let Some(control) = self.control.get() {
+                    let _ = control.close(session_id, "provider lost session").await;
+                }
+                self.shared.changed.notify_waiters();
+            }
         }
-        let mut early = self.shared.early.lock().await;
-        if early.len() >= 256 {
-            early.clear();
-        }
-        early.insert(seq, response.to_vec());
     }
 
     async fn on_event(&self, session_id: &str, action: ControlAction) {

@@ -72,8 +72,21 @@ impl RmQmiCardBackend {
         // The basic channel (0 on the card) is owned by the modem and QMI
         // rejects APDUs on it (status 1, code 48).
         let channel = if channel == 0 {
-            block_on(client.open_channel(slot, aid))
-                .map_err(|err| format!("open logical channel: {err}"))?
+            match block_on(client.open_channel(slot, aid)) {
+                Ok(channel) => channel,
+                Err(err) => {
+                    // A previous provider process may have left its logical
+                    // channel open in the modem. Reclaim the small ID space
+                    // (1..=4) before giving up, so a daemon restart does not
+                    // require rebooting the phone.
+                    log::warn!("open logical channel failed ({err}), reclaiming stale channels");
+                    for stale in 1..=4u8 {
+                        let _ = block_on(client.close_channel(slot, stale));
+                    }
+                    block_on(client.open_channel(slot, aid))
+                        .map_err(|err| format!("open logical channel: {err}"))?
+                }
+            }
         } else {
             channel
         };

@@ -199,12 +199,13 @@ impl Node {
         );
 
         let refresher = self.clone();
+        let refresh_topic = announce_topic.clone();
         let refresh_payload = announce.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(30)).await;
                 let _ = refresher
-                    .publish(&announce_topic, refresh_payload.clone(), BROADCAST, true)
+                    .publish(&refresh_topic, refresh_payload.clone(), BROADCAST, true)
                     .await;
             }
         });
@@ -222,6 +223,14 @@ impl Node {
                     log::info!("MQTT connected: {connack:?}");
                     if let Err(err) = self.subscribe_topics().await {
                         log::warn!("resubscribe failed: {err}");
+                    }
+                    // The LWT clears our retained presence on disconnect, so
+                    // restore it as soon as the broker is reachable again.
+                    if let Err(err) = self
+                        .publish(&announce_topic, announce.clone(), BROADCAST, true)
+                        .await
+                    {
+                        log::warn!("reannounce after reconnect failed: {err}");
                     }
                 }
                 Ok(_) => {}
@@ -486,7 +495,10 @@ impl Node {
                 response,
                 error,
             } => match error {
-                Some(err) => log::warn!("APDU {session_id}/{seq} failed: {err}"),
+                Some(err) => {
+                    log::warn!("APDU {session_id}/{seq} failed: {err}");
+                    self.frontend.on_apdu_error(session_id, *seq, err).await;
+                }
                 None => match hex::decode(response) {
                     Ok(bytes) => {
                         self.frontend
