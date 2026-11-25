@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+hidl = ["uim-frontend-hidl/hidl-shim"]
+
 [dependencies]
 bridge-mqtt-protocol.workspace = true
 bridge-mqtt-node.workspace = true

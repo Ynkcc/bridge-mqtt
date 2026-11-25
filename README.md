@@ -106,8 +106,15 @@ CLI 默认 socket 为 `/tmp/bridge-mqtt.sock`，可用 `--socket` 覆盖（需�
   `CONN_AVAILABLE → CARD_INSERTED → CARD_RESET+ATR` 推卡时序。
 - `crates/uim-frontend-aidl`：`rsbinder` + vendored QTI AIDL，直连
   `IUimRemoteServiceClient/uimRemoteClient0|1`，不依赖 `libbinder_ndk.so`。
-- `crates/uim-frontend-hidl`：HIDL 1.0 通过 `native/` 的 C++ hwbinder shim 接入；
-  真机构建用 `--features hidl-shim`，并设置 `ANDROID_NDK_HOME` / `AOSP_ROOT`
-  （可选 `SOFTSIM_ROOT`）。宿主类型检查可用 `UIM_HIDL_SKIP_LINK=1`。
+- `crates/uim-frontend-hidl`：HIDL 1.0 通过 `native/` 的 C++ hwbinder shim 接入。
+  真机构建（含 AIDL，产物在 `target/aarch64-linux-android/release/`）：
+  ```bash
+  AOSP_ROOT=/home/ynk/Projects/aosp \
+  SOFTSIM_ROOT=/home/ynk/Projects/cloud_sim/softsim \
+  cargo ndk -t aarch64-linux-android --platform 35 build --release \
+    -p bridge-mqtt --features bridge-mqtt/hidl
+  ```
+  宿主类型检查可用 `UIM_HIDL_SKIP_LINK=1`；不启用 `hidl` feature 时交叉编译
+  只含 AIDL/`log` 前端。
 
 厂商特有逻辑（如一加 ColorOS 的 vSIM 标记）不在这些通用前端内。

@@ -2,7 +2,8 @@
 //!
 //! HIDL has no Rust binder stack in this workspace, so the hwbinder side is a
 //! small C++ shim (`native/`) exposing a C ABI. Build the real frontend with
-//! `--features hidl-shim` and the Android NDK/AOSP environment described in
+//! `--features uim-frontend-hidl/hidl-shim` (or `--features bridge-mqtt/hidl`
+//! from the application) and the Android NDK/AOSP environment described in
 //! `build.rs`. Without the feature this crate still compiles on the host and
 //! [`attach`] returns a descriptive error.
 
