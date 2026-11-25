@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bridge_mqtt::{build_cards, control_socket, load_config, run_control_server, runtime_config};
-use bridge_mqtt_node::Node;
+use bridge_mqtt_node::{LoggingFrontend, Node, UimFrontend};
 use clap::Parser;
 use uim_frontend_common::DeferredFrontend;
 
@@ -25,29 +25,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let config = load_config(&args.config)?;
     let socket = control_socket(&config);
+    let kind = config.frontend.kind.clone();
+    let capabilities = config.frontend.capabilities.clone();
 
     // The HAL callback needs a FrontendHandle, while the frontend needs the
     // NodeControl returned by Node::new; DeferredFrontend breaks that cycle.
-    let deferred = DeferredFrontend::new(config.frontend.capabilities.clone());
+    // The log frontend has no HAL callbacks and stays a real LoggingFrontend.
+    let deferred = match kind.as_str() {
+        "log" => None,
+        "aidl" | "hidl" => Some(DeferredFrontend::new(capabilities.clone())),
+        other => return Err(format!("unknown frontend kind: {other}").into()),
+    };
+    let frontend: Arc<dyn UimFrontend> = match &deferred {
+        Some(placeholder) => Arc::new(placeholder.clone()),
+        None => Arc::new(LoggingFrontend::with_capabilities(capabilities)),
+    };
     let node = Node::new(
         runtime_config(&config, None)?,
         build_cards(&config.cards)?,
-        Arc::new(deferred.clone()),
+        frontend,
     )?;
     let control = node.control();
 
-    let kind = config.frontend.kind.clone();
-    match kind.as_str() {
-        "log" => {}
-        "aidl" => {
-            let cfg = config.frontend.to_uim_config()?;
-            uim_frontend_aidl::attach(&deferred, control.clone(), cfg)?;
-        }
-        "hidl" => {
-            let cfg = config.frontend.to_uim_config()?;
-            uim_frontend_hidl::attach(&deferred, control.clone(), cfg)?;
-        }
-        other => return Err(format!("unknown frontend kind: {other}").into()),
+    if let Some(placeholder) = &deferred {
+        let cfg = config.frontend.to_uim_config()?;
+        let _frontend = match kind.as_str() {
+            "aidl" => uim_frontend_aidl::attach(placeholder, control.clone(), cfg)?,
+            "hidl" => uim_frontend_hidl::attach(placeholder, control.clone(), cfg)?,
+            _ => unreachable!(),
+        };
     }
 
     let runner = node.clone();
