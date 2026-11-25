@@ -5,15 +5,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bridge_mqtt::{build_cards, control_socket, load_config, run_control_server, runtime_config};
-use bridge_mqtt_node::{LoggingFrontend, Node};
+use bridge_mqtt_node::Node;
 use clap::Parser;
+use uim_frontend_common::DeferredFrontend;
 
 #[derive(Parser)]
 #[command(name = "bridge-mqtt", about = "MQTT SIM bridge daemon")]
 struct Args {
     #[arg(short, long, default_value = "apps/bridge-mqtt/config.toml")]
     config: String,
-    /// Override frontend.auto_bind from the config file.
+    /// Override frontend.auto_bind from the config file (log frontend only).
     #[arg(long)]
     auto: bool,
 }
@@ -25,14 +26,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = load_config(&args.config)?;
     let socket = control_socket(&config);
 
+    // The HAL callback needs a FrontendHandle, while the frontend needs the
+    // NodeControl returned by Node::new; DeferredFrontend breaks that cycle.
+    let deferred = DeferredFrontend::new(config.frontend.capabilities.clone());
     let node = Node::new(
         runtime_config(&config, None)?,
         build_cards(&config.cards)?,
-        Arc::new(LoggingFrontend::with_capabilities(
-            config.frontend.capabilities,
-        )),
+        Arc::new(deferred.clone()),
     )?;
     let control = node.control();
+
+    let kind = config.frontend.kind.clone();
+    match kind.as_str() {
+        "log" => {}
+        "aidl" => {
+            let cfg = config.frontend.to_uim_config()?;
+            uim_frontend_aidl::attach(&deferred, control.clone(), cfg)?;
+        }
+        "hidl" => {
+            let cfg = config.frontend.to_uim_config()?;
+            uim_frontend_hidl::attach(&deferred, control.clone(), cfg)?;
+        }
+        other => return Err(format!("unknown frontend kind: {other}").into()),
+    }
 
     let runner = node.clone();
     tokio::spawn(async move {
@@ -49,7 +65,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    if args.auto || config.frontend.auto_bind.unwrap_or(false) {
+    if kind == "log" && (args.auto || config.frontend.auto_bind.unwrap_or(false)) {
         tokio::spawn(async move {
             loop {
                 let _ = control.discover(None, None).await;

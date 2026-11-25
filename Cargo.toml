@@ -2,6 +2,9 @@
 members = [
     "crates/bridge-mqtt-protocol",
     "crates/bridge-mqtt-node",
+    "crates/uim-frontend-common",
+    "crates/uim-frontend-aidl",
+    "crates/uim-frontend-hidl",
     "apps/bridge-mqtt",
 ]
 resolver = "3"
@@ -23,3 +26,7 @@ thiserror = "2"
 async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
 toml = "0.8"
+log = "0.4"
+uim-frontend-common = { path = "crates/uim-frontend-common" }
+uim-frontend-aidl = { path = "crates/uim-frontend-aidl" }
+uim-frontend-hidl = { path = "crates/uim-frontend-hidl" }

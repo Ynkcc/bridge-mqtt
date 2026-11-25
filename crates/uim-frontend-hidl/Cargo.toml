@@ -1,0 +1,19 @@
+[package]
+name = "uim-frontend-hidl"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "QTI HIDL UIM Remote frontend for the MQTT SIM bridge"
+
+[features]
+default = []
+# Compile the C++ hwbinder shim. Requires ANDROID_NDK_HOME, AOSP_ROOT and
+# SOFTSIM_ROOT (see build.rs). Without it the crate still builds on the host
+# but attach() returns a descriptive error.
+hidl-shim = []
+
+[dependencies]
+bridge-mqtt-node.workspace = true
+log.workspace = true
+uim-frontend-common.workspace = true

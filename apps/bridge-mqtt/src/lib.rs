@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bridge_mqtt_node::{CardBackend, Config, MockCardBackend, Node, NodeControl, RmQmiCardBackend};
 use bridge_mqtt_protocol::{
@@ -37,10 +38,76 @@ pub struct BrokerConfig {
     pub keep_alive_secs: Option<u64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 pub struct FrontendConfig {
+    /// `log` keeps the old behaviour; `aidl` / `hidl` attach a UIM frontend.
+    #[serde(default = "default_frontend_kind")]
+    pub kind: String,
     pub capabilities: Vec<Capability>,
     pub auto_bind: Option<bool>,
+    #[serde(default)]
+    pub instance: Option<String>,
+    #[serde(default = "default_uim_slot")]
+    pub slot: i32,
+    #[serde(default)]
+    pub atr: Option<String>,
+    #[serde(default)]
+    pub card_id: Option<String>,
+    #[serde(default)]
+    pub aid: Option<String>,
+    #[serde(default)]
+    pub apdu_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub bind_interval_ms: Option<u64>,
+    #[serde(default)]
+    pub bind_retry_ms: Option<u64>,
+    #[serde(default)]
+    pub watchdog_ms: Option<u64>,
+}
+
+fn default_frontend_kind() -> String {
+    "log".to_string()
+}
+
+fn default_uim_slot() -> i32 {
+    0
+}
+
+impl FrontendConfig {
+    pub fn to_uim_config(
+        &self,
+    ) -> Result<uim_frontend_common::FrontendConfig, String> {
+        use uim_frontend_common::{FrontendConfig as UimFrontendConfig, DEFAULT_ATR};
+
+        let atr = match self.atr.as_deref() {
+            Some(value) if !value.is_empty() => hex::decode(value)
+                .map_err(|err| format!("bad frontend ATR: {err}"))?,
+            _ => DEFAULT_ATR.to_vec(),
+        };
+        let mut config = UimFrontendConfig {
+            slot: self.slot,
+            instance: self.instance.clone(),
+            atr,
+            card_id: self.card_id.clone().filter(|value| !value.is_empty()),
+            aid: self.aid.clone().filter(|value| !value.is_empty()),
+            auto_bind: self.auto_bind.unwrap_or(true),
+            capabilities: self.capabilities.clone(),
+            ..UimFrontendConfig::default()
+        };
+        if let Some(ms) = self.apdu_timeout_ms {
+            config.apdu_timeout = Duration::from_millis(ms);
+        }
+        if let Some(ms) = self.bind_interval_ms {
+            config.bind_interval = Duration::from_millis(ms);
+        }
+        if let Some(ms) = self.bind_retry_ms {
+            config.bind_retry = Duration::from_millis(ms);
+        }
+        if let Some(ms) = self.watchdog_ms {
+            config.watchdog = Duration::from_millis(ms);
+        }
+        Ok(config)
+    }
 }
 
 #[derive(Deserialize, Clone)]

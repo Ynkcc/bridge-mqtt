@@ -1,0 +1,15 @@
+[package]
+name = "uim-frontend-common"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Shared UIM Remote frontend logic for the MQTT SIM bridge"
+
+[dependencies]
+async-trait.workspace = true
+bridge-mqtt-node.workspace = true
+bridge-mqtt-protocol.workspace = true
+hex.workspace = true
+log.workspace = true
+tokio.workspace = true

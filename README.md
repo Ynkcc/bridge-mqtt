@@ -98,8 +98,16 @@ CLI 默认 socket 为 `/tmp/bridge-mqtt.sock`，可用 `--socket` 覆盖（需�
 | `close <session> [reason]` | 关闭会话 |
 | `quit` | 退出 |
 
-## 与现有 AIDL 前端集成
+## UIM Remote 前端
 
-`bridge-mqtt-node` 提供 `CardBackend` / `UimFrontend` trait。把 `client-rs` 的 AIDL
-回调实现为 `UimFrontend`（在 `on_apdu_response` 调 `uimRemoteServiceClientApduReq`），
-或把 `CardBackend` 换成 `RmQmiCardBackend` 直接读物理卡。
+`[frontend] kind` 可选 `log`（旧行为）、`aidl`、`hidl`：
+
+- `crates/uim-frontend-common`：卡发现/会话绑定、APDU 排队与 `seq` 关联、
+  `CONN_AVAILABLE → CARD_INSERTED → CARD_RESET+ATR` 推卡时序。
+- `crates/uim-frontend-aidl`：`rsbinder` + vendored QTI AIDL，直连
+  `IUimRemoteServiceClient/uimRemoteClient0|1`，不依赖 `libbinder_ndk.so`。
+- `crates/uim-frontend-hidl`：HIDL 1.0 通过 `native/` 的 C++ hwbinder shim 接入；
+  真机构建用 `--features hidl-shim`，并设置 `ANDROID_NDK_HOME` / `AOSP_ROOT`
+  （可选 `SOFTSIM_ROOT`）。宿主类型检查可用 `UIM_HIDL_SKIP_LINK=1`。
+
+厂商特有逻辑（如一加 ColorOS 的 vSIM 标记）不在这些通用前端内。

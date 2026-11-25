@@ -13,8 +13,20 @@ tls = true
 keep_alive_secs = 30
 
 [frontend]
+# log = 仅 MQTT 控制台（旧行为）；aidl / hidl = 接高通 UIM Remote HAL。
+kind = "log"
 capabilities = ["uim_consumer", "controller"]
 auto_bind = true
+# 以下参数仅 aidl / hidl 前端使用。
+# instance = "uimRemoteClient0"   # 默认由 slot 推导
+slot = 0
+# atr = "3B9F94801FC78031E0..."    # 留空时用卡后端上报的 ATR，再退化为内置值
+# card_id = "lmi-usim"             # 自动绑定时的过滤条件
+# aid = "A0000000871002FF86FFFF89FFFFFFFF"
+apdu_timeout_ms = 30000
+bind_interval_ms = 5000
+bind_retry_ms = 1000
+watchdog_ms = 10000
 
 # 一个节点可以提供多张卡；每张卡在协议里有独立的 card_id。
 # kind = "qmi" 用纯 Rust rm-qmi；kind = "mock" 为内存卡。

@@ -563,6 +563,21 @@ pub struct NodeControl {
 }
 
 impl NodeControl {
+    /// Offers received from card providers, used by frontend auto-binding.
+    pub async fn offers(&self) -> Vec<OfferInfo> {
+        self.offers.lock().await.values().cloned().collect()
+    }
+
+    /// Current sessions, used to avoid opening duplicate card sessions.
+    pub async fn sessions(&self) -> Vec<(SessionId, SessionInfo)> {
+        self.sessions
+            .lock()
+            .await
+            .iter()
+            .map(|(id, info)| (id.clone(), info.clone()))
+            .collect()
+    }
+
     async fn send(&self, to: &str, payload: Payload) -> Result<Envelope, NodeError> {
         let topic = self
             .cfg

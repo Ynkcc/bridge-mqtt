@@ -1,0 +1,17 @@
+[package]
+name = "uim-frontend-aidl"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "QTI AIDL UIM Remote frontend for the MQTT SIM bridge"
+
+[dependencies]
+bridge-mqtt-node.workspace = true
+log.workspace = true
+rsbinder = { version = "0.13", default-features = false, features = ["android_15", "android_16"] }
+uim-frontend-common.workspace = true
+
+[build-dependencies]
+miette = "7"
+rsbinder-aidl = "0.13"

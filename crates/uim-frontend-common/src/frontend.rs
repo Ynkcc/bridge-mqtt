@@ -1,0 +1,405 @@
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use bridge_mqtt_node::{CardInfo, NodeControl, UimFrontend};
+use bridge_mqtt_protocol::{Capability, ControlAction};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify, OnceCell};
+
+use crate::config::FrontendConfig;
+use crate::event::{EventKind, UimEvent};
+use crate::handle::FrontendSignal;
+use crate::modem::UimModem;
+
+/// Commands flowing from the MQTT-facing frontend to the platform HAL.
+#[derive(Clone, Debug)]
+enum ModemCommand {
+    Event(UimEvent),
+    ApduResponse { status: i32, response: Vec<u8> },
+}
+
+struct ApduJob {
+    command: Vec<u8>,
+}
+
+struct Shared {
+    session: Mutex<Option<String>>,
+    atr: StdMutex<Vec<u8>>,
+    pending: Mutex<HashMap<u64, oneshot::Sender<Vec<u8>>>>,
+    early: Mutex<HashMap<u64, Vec<u8>>>,
+    last_activity: StdMutex<Instant>,
+    retries: AtomicU32,
+    waiting_radio: AtomicBool,
+    binding: AtomicBool,
+    binding_since: Mutex<Instant>,
+    changed: Notify,
+}
+
+/// UimFrontend that bridges MQTT card sessions to a UIM Remote HAL.
+///
+/// APDU indications are queued and processed one at a time because the modem
+/// expects a response per indication and the MQTT transport is asynchronous.
+pub struct UimBridgeFrontend {
+    control: OnceCell<NodeControl>,
+    cfg: FrontendConfig,
+    shared: Arc<Shared>,
+    modem_tx: mpsc::UnboundedSender<ModemCommand>,
+    apdu_tx: mpsc::UnboundedSender<ApduJob>,
+}
+
+impl UimBridgeFrontend {
+    /// Build the frontend and start its worker tasks. `signals` comes from
+    /// [`FrontendHandle::new`](crate::FrontendHandle::new).
+    pub fn new<M: UimModem>(
+        modem: Arc<M>,
+        cfg: FrontendConfig,
+        signals: mpsc::UnboundedReceiver<FrontendSignal>,
+    ) -> Arc<Self> {
+        let (modem_tx, modem_rx) = mpsc::unbounded_channel();
+        let (apdu_tx, apdu_rx) = mpsc::unbounded_channel();
+        let shared = Arc::new(Shared {
+            session: Mutex::new(None),
+            atr: StdMutex::new(cfg.atr.clone()),
+            pending: Mutex::new(HashMap::new()),
+            early: Mutex::new(HashMap::new()),
+            last_activity: StdMutex::new(Instant::now()),
+            retries: AtomicU32::new(0),
+            waiting_radio: AtomicBool::new(false),
+            binding: AtomicBool::new(false),
+            binding_since: Mutex::new(Instant::now()),
+            changed: Notify::new(),
+        });
+        let frontend = Arc::new(Self {
+            control: OnceCell::new(),
+            cfg,
+            shared,
+            modem_tx,
+            apdu_tx,
+        });
+
+        tokio::spawn(modem_worker(modem, modem_rx));
+
+        let worker = frontend.clone();
+        tokio::spawn(async move { worker.signal_loop(signals).await });
+
+        let worker = frontend.clone();
+        tokio::spawn(async move { worker.apdu_loop(apdu_rx).await });
+
+        let worker = frontend.clone();
+        tokio::spawn(async move { worker.bind_loop().await });
+
+        let worker = frontend.clone();
+        tokio::spawn(async move { worker.watchdog_loop().await });
+
+        frontend
+    }
+
+    /// Supply the node control handle after `Node::new` has been called.
+    pub fn bind_control(&self, control: NodeControl) -> Result<(), String> {
+        self.control
+            .set(control)
+            .map_err(|_| "node control already bound".to_string())
+    }
+
+    fn send_event(&self, event: UimEvent) {
+        if self.modem_tx.send(ModemCommand::Event(event)).is_err() {
+            log::warn!("modem worker stopped, dropping event");
+        }
+    }
+
+    fn send_apdu_response(&self, status: i32, response: Vec<u8>) {
+        if self
+            .modem_tx
+            .send(ModemCommand::ApduResponse { status, response })
+            .is_err()
+        {
+            log::warn!("modem worker stopped, dropping APDU response");
+        }
+    }
+
+    fn send_card_reset(&self) {
+        let atr = self.shared.atr.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        self.send_event(UimEvent::reset(atr));
+    }
+
+    fn note_activity(&self) {
+        *self.shared.last_activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        self.shared.retries.store(0, Ordering::SeqCst);
+    }
+
+    async fn signal_loop(&self, mut signals: mpsc::UnboundedReceiver<FrontendSignal>) {
+        while let Some(signal) = signals.recv().await {
+            match signal {
+                FrontendSignal::ApduInd(command) => {
+                    self.note_activity();
+                    if self.apdu_tx.send(ApduJob { command }).is_err() {
+                        log::warn!("APDU worker stopped, dropping indication");
+                    }
+                }
+                FrontendSignal::ConnectInd | FrontendSignal::PowerUpInd | FrontendSignal::ResetInd => {
+                    log::debug!("UIM connect/power/reset indication, re-pushing CARD_RESET");
+                    self.note_activity();
+                    self.send_card_reset();
+                }
+                FrontendSignal::DisconnectInd => {
+                    log::debug!("UIM disconnect indication");
+                }
+                FrontendSignal::RadioState { state, .. } => {
+                    if state == 0 {
+                        self.shared.waiting_radio.store(true, Ordering::SeqCst);
+                    } else if self.shared.waiting_radio.swap(false, Ordering::SeqCst) {
+                        let atr = self.shared.atr.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        self.send_event(UimEvent::conn_available(atr));
+                    }
+                }
+                FrontendSignal::CardInitStatus {
+                    app_type,
+                    app_state,
+                } => {
+                    log::debug!("cardInitStatus app_type={app_type} app_state={app_state}");
+                }
+            }
+        }
+    }
+
+    async fn wait_session(&self) -> Option<String> {
+        let started = Instant::now();
+        loop {
+            if let Some(session) = self.shared.session.lock().await.clone() {
+                return Some(session);
+            }
+            if started.elapsed() >= self.cfg.apdu_timeout {
+                return None;
+            }
+            tokio::select! {
+                _ = self.shared.changed.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
+        }
+    }
+
+    async fn apdu_loop(&self, mut jobs: mpsc::UnboundedReceiver<ApduJob>) {
+        while let Some(job) = jobs.recv().await {
+            self.handle_apdu(job).await;
+        }
+    }
+
+    async fn handle_apdu(&self, job: ApduJob) {
+        let Some(control) = self.control.get() else {
+            log::warn!("APDU received before node control was bound");
+            self.send_apdu_response(1, Vec::new());
+            return;
+        };
+        let Some(session) = self.wait_session().await else {
+            log::warn!("APDU dropped: no card session available");
+            self.send_apdu_response(1, Vec::new());
+            return;
+        };
+
+        let seq = match control.apdu(&session, &job.command).await {
+            Ok(seq) => seq,
+            Err(err) => {
+                log::warn!("APDU publish failed: {err}");
+                self.send_apdu_response(1, Vec::new());
+                return;
+            }
+        };
+
+        // The response can arrive before we finish publishing; keep early
+        // replies keyed by seq so no broker race is lost.
+        if let Some(response) = self.shared.early.lock().await.remove(&seq) {
+            self.send_apdu_response(0, response);
+            return;
+        }
+
+        let (tx, rx) = oneshot::channel();
+        self.shared.pending.lock().await.insert(seq, tx);
+        let outcome = tokio::time::timeout(self.cfg.apdu_timeout, rx).await;
+        self.shared.pending.lock().await.remove(&seq);
+
+        match outcome {
+            Ok(Ok(response)) => self.send_apdu_response(0, response),
+            Ok(Err(_)) => {
+                log::warn!("APDU {seq} response channel closed");
+                self.send_apdu_response(1, Vec::new());
+            }
+            Err(_) => {
+                log::warn!("APDU {seq} timed out after {:?}", self.cfg.apdu_timeout);
+                self.send_apdu_response(1, Vec::new());
+            }
+        }
+    }
+
+    async fn bind_loop(&self) {
+        if !self.cfg.auto_bind {
+            return;
+        }
+        loop {
+            let Some(control) = self.control.get() else {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            };
+            let has_session = self.shared.session.lock().await.is_some()
+                || !control.sessions().await.is_empty();
+            if has_session {
+                tokio::time::sleep(self.cfg.bind_interval).await;
+                continue;
+            }
+
+            if self.shared.binding.load(Ordering::SeqCst) {
+                let since = *self.shared.binding_since.lock().await;
+                if since.elapsed() < self.cfg.bind_timeout {
+                    tokio::time::sleep(self.cfg.bind_retry).await;
+                    continue;
+                }
+                log::warn!("session open timed out, retrying card discovery");
+                self.shared.binding.store(false, Ordering::SeqCst);
+            }
+
+            self.shared.binding.store(true, Ordering::SeqCst);
+            *self.shared.binding_since.lock().await = Instant::now();
+
+            let request_id = match control
+                .discover(self.cfg.card_id.as_deref(), self.cfg.aid.as_deref())
+                .await
+            {
+                Ok(id) => id,
+                Err(err) => {
+                    log::warn!("discover failed: {err}");
+                    self.shared.binding.store(false, Ordering::SeqCst);
+                    tokio::time::sleep(self.cfg.bind_interval).await;
+                    continue;
+                }
+            };
+
+            tokio::time::sleep(self.cfg.bind_retry).await;
+            let offer = control
+                .offers()
+                .await
+                .into_iter()
+                .find(|offer| offer.request_id == request_id);
+            match offer {
+                Some(offer) => {
+                    log::info!("opening card {} from {}", offer.card_id, offer.peer);
+                    if let Err(err) = control.open_session(&offer.offer_id).await {
+                        log::warn!("open_session failed: {err}");
+                        self.shared.binding.store(false, Ordering::SeqCst);
+                    }
+                }
+                None => self.shared.binding.store(false, Ordering::SeqCst),
+            }
+            tokio::time::sleep(self.cfg.bind_interval).await;
+        }
+    }
+
+    async fn watchdog_loop(&self) {
+        loop {
+            tokio::time::sleep(self.cfg.watchdog).await;
+            let idle = self
+                .shared
+                .last_activity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .elapsed();
+            if idle < self.cfg.watchdog {
+                continue;
+            }
+            let retries = self.shared.retries.load(Ordering::SeqCst);
+            if retries >= 3 {
+                continue;
+            }
+            log::warn!("no UIM indication for {idle:?}, retry {}: reset connection", retries + 1);
+            self.send_event(UimEvent::simple(EventKind::ConnUnavailable));
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let atr = self.shared.atr.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            self.send_event(UimEvent::conn_available(atr));
+            self.shared.retries.fetch_add(1, Ordering::SeqCst);
+            *self.shared.last_activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        }
+    }
+}
+
+#[async_trait]
+impl UimFrontend for UimBridgeFrontend {
+    fn capabilities(&self) -> Vec<Capability> {
+        self.cfg.capabilities.clone()
+    }
+
+    async fn on_peer(&self, node_id: &str, _info: &CardInfo) {
+        log::debug!("UIM peer announced: {node_id}");
+    }
+
+    async fn on_session_ready(&self, session_id: &str, info: &CardInfo) {
+        let atr = if self.cfg.atr.is_empty() {
+            info.atr
+                .as_deref()
+                .and_then(|hex| hex::decode(hex).ok())
+                .filter(|bytes| !bytes.is_empty())
+                .unwrap_or_else(|| self.cfg.atr.clone())
+        } else {
+            self.cfg.atr.clone()
+        };
+        *self.shared.atr.lock().unwrap_or_else(|e| e.into_inner()) = atr.clone();
+        self.shared.binding.store(false, Ordering::SeqCst);
+        *self.shared.session.lock().await = Some(session_id.to_string());
+        self.note_activity();
+        self.shared.changed.notify_waiters();
+
+        log::info!("UIM session {session_id} ready, pushing virtual card");
+        self.send_event(UimEvent::conn_available(atr.clone()));
+        self.send_event(UimEvent::simple(EventKind::CardInserted));
+        self.send_event(UimEvent::reset(atr));
+    }
+
+    async fn on_apdu_response(&self, _session_id: &str, seq: u64, response: &[u8]) {
+        self.note_activity();
+        if let Some(tx) = self.shared.pending.lock().await.remove(&seq) {
+            let _ = tx.send(response.to_vec());
+            return;
+        }
+        let mut early = self.shared.early.lock().await;
+        if early.len() >= 256 {
+            early.clear();
+        }
+        early.insert(seq, response.to_vec());
+    }
+
+    async fn on_event(&self, session_id: &str, action: ControlAction) {
+        if action == ControlAction::Reset {
+            self.send_card_reset();
+            return;
+        }
+        let Some(control) = self.control.get() else {
+            return;
+        };
+        let label = format!("{action:?}");
+        if let Err(err) = control.control(session_id, action).await {
+            log::warn!("control {label} failed: {err}");
+        }
+    }
+
+    async fn on_session_closed(&self, session_id: &str, _reason: &str) {
+        let mut current = self.shared.session.lock().await;
+        if current.as_deref() == Some(session_id) {
+            log::warn!("UIM session {session_id} closed");
+            current.take();
+            self.shared.changed.notify_waiters();
+        }
+    }
+}
+
+async fn modem_worker<M: UimModem>(modem: Arc<M>, mut commands: mpsc::UnboundedReceiver<ModemCommand>) {
+    while let Some(command) = commands.recv().await {
+        let result = match command {
+            ModemCommand::Event(event) => modem.send_event(&event),
+            ModemCommand::ApduResponse { status, response } => {
+                modem.send_apdu_response(status, &response)
+            }
+        };
+        if let Err(err) = result {
+            log::warn!("UIM HAL send failed: {err}");
+        }
+    }
+}
