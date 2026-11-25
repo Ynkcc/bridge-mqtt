@@ -421,7 +421,13 @@ impl UimFrontend for UimBridgeFrontend {
         if current.as_deref() == Some(session_id) {
             log::warn!("UIM session {session_id} closed");
             current.take();
+            drop(current);
             self.shared.changed.notify_waiters();
+            // Explicit CLI close must remove the virtual card, otherwise the
+            // modem keeps talking to a dead session and never falls back to
+            // the physical SIM inserted in this phone.
+            self.send_event(UimEvent::simple(EventKind::CardRemoved));
+            self.send_event(UimEvent::simple(EventKind::ConnUnavailable));
         }
     }
 }

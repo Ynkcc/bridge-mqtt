@@ -138,6 +138,7 @@ impl Node {
             sessions: self.sessions.clone(),
             offers: self.offers.clone(),
             seq: self.seq.clone(),
+            frontend: self.frontend.clone(),
         }
     }
 
@@ -572,6 +573,7 @@ pub struct NodeControl {
     sessions: Arc<Mutex<HashMap<SessionId, SessionInfo>>>,
     offers: Arc<Mutex<HashMap<String, OfferInfo>>>,
     seq: Arc<AtomicU64>,
+    frontend: Arc<dyn UimFrontend>,
 }
 
 impl NodeControl {
@@ -713,15 +715,19 @@ impl NodeControl {
 
     pub async fn close(&self, session_id: &str, reason: &str) -> Result<(), NodeError> {
         let peer = self.session_peer(session_id).await?;
-        self.send(
-            &peer,
-            Payload::SessionClose {
-                session_id: session_id.to_string(),
-                reason: reason.to_string(),
-            },
-        )
-        .await?;
+        let result = self
+            .send(
+                &peer,
+                Payload::SessionClose {
+                    session_id: session_id.to_string(),
+                    reason: reason.to_string(),
+                },
+            )
+            .await;
         self.sessions.lock().await.remove(session_id);
-        Ok(())
+        // A CLI-initiated close must reach the HAL frontend too, so the modem
+        // removes the virtual card and can fall back to the local SIM.
+        self.frontend.on_session_closed(session_id, reason).await;
+        result.map(|_| ())
     }
 }

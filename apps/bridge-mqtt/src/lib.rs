@@ -315,8 +315,61 @@ impl Cli {
                     .await
                     .map_err(|e| e.to_string())?;
             }
+            "select" => {
+                // One CLI operation for four-card/two-standby: drop whatever
+                // this phone is using, then bind the requested physical card.
+                let card_id = parts.next().ok_or("usage: select <card_id>")?;
+                let sessions: Vec<String> = self
+                    .control
+                    .sessions()
+                    .await
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect();
+                for session in sessions {
+                    self.control
+                        .close(&session, "select")
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                self.control
+                    .discover(Some(card_id), None)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                let offer = self
+                    .control
+                    .offers()
+                    .await
+                    .into_iter()
+                    .find(|offer| offer.card_id == card_id)
+                    .ok_or_else(|| format!("no offer for {card_id}"))?;
+                let session = self
+                    .control
+                    .open_session(&offer.offer_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let _ = writeln!(out, "selected {card_id} session {session}");
+            }
+            "local" => {
+                let sessions: Vec<String> = self
+                    .control
+                    .sessions()
+                    .await
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect();
+                for session in sessions {
+                    self.control
+                        .close(&session, "local")
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                let _ = writeln!(out, "local card selected");
+            }
             "help" => {
-                let _ = writeln!(out, "commands: cards | discover [card_id|-) [aid|-] | offers | sessions | open <offer_id> | apdu <session> <hex> | ctrl <session> <action> | close <session> | quit");
+                let _ = writeln!(out, "commands: cards | discover [card_id|-) [aid|-] | offers | sessions | open <offer_id> | apdu <session> <hex> | ctrl <session> <action> | close <session> | select <card_id> | local | quit");
             }
             "" => {}
             other => return Err(format!("unknown command: {other}")),
