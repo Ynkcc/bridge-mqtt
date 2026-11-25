@@ -160,12 +160,16 @@ impl CardBackend for RmQmiCardBackend {
         if apdu.is_empty() {
             return Err("empty APDU".into());
         }
-        // Forward the APDU untouched. The modem owns the logical-channel bits
-        // in CLA; rewriting them folds every channel onto the single provider
-        // channel and corrupts per-channel card state. QMI handles the CLA
-        // channel bits itself (same as the historical qmicli bridge).
-        let command = apdu.to_vec();
+        let mut command = apdu.to_vec();
+        // Use the single auxiliary channel opened at startup. Do not derive the
+        // QMI channel from the APDU's low CLA bits (0/A0/80 are all valid CLA
+        // values), but do write that channel into the low CLA bits: QMI takes
+        // the channel as a separate parameter and does not rewrite the APDU,
+        // so CLA and channel_id must agree (same as all historical bridges).
         let qmi_channel = self.info.channel as u8;
+        if qmi_channel != 0 {
+            command[0] = (command[0] & 0xFC) | (qmi_channel & 0x03);
+        }
         let mut client = self.client.lock().map_err(|err| err.to_string())?;
         log::info!(
             "APDU_TRACE QMI_TX slot={} qmi_ch={} aid={} orig={} cmd={}",
