@@ -119,7 +119,7 @@ pub struct CardConfig {
     #[serde(default = "default_channel")]
     pub channel: u8,
     #[serde(default)]
-    pub aid: String,
+    pub aid: Option<String>,
 }
 
 fn default_slot() -> u8 {
@@ -170,11 +170,17 @@ fn build_backend(config: &CardConfig) -> Result<Arc<dyn CardBackend>, String> {
             config.channel as i32,
         ))),
         "qmi" => {
-            let aid = hex::decode(&config.aid).map_err(|err| format!("bad AID: {err}"))?;
+            let aid = config
+                .aid
+                .as_deref()
+                .filter(|value| !value.is_empty())
+                .map(hex::decode)
+                .transpose()
+                .map_err(|err| format!("bad AID: {err}"))?;
             Ok(Arc::new(RmQmiCardBackend::new(
                 config.slot,
                 config.channel,
-                &aid,
+                aid.as_deref(),
             )?))
         }
         other => Err(format!("unknown card backend: {other}")),

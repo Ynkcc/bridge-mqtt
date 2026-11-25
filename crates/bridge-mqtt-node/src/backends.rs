@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use bridge_mqtt_protocol::ControlAction;
 use futures::executor::block_on;
 use rm_client_core::LocalUim;
+use rm_qmi::types::uim;
 use rm_qmi::{BusSocket, QmiClient, QrtrTransport};
 
 use crate::backend::{CardBackend, CardInfo};
@@ -51,8 +52,44 @@ pub struct RmQmiCardBackend {
     info: CardInfo,
 }
 
+type QrtrClient = QmiClient<QrtrTransport<BusSocket>>;
+
+/// `QmiUimCardApplicationState::Ready` and `QmiUimCardApplicationType::USIM`.
+const APP_STATE_READY: u8 = 7;
+const APP_TYPE_USIM: u8 = 2;
+
+/// Read the AID of the ready USIM application from the modem's card status.
+/// The full AID is card specific, so it should not be hardcoded in the config.
+fn detect_aid(client: &mut QrtrClient, slot: u8) -> Result<Vec<u8>, String> {
+    let status = block_on(client.with_session(async |session| {
+        session.call(uim::messages::get_card_status::Request {}).await
+    }))
+    .map_err(|err| format!("UIM card status: {err}"))?;
+    let cards = status
+        .card_status
+        .ok_or("no card status in UIM response")?
+        .cards;
+    let card = cards
+        .get(usize::from(slot).saturating_sub(1))
+        .ok_or_else(|| format!("slot {slot} missing from card status"))?;
+    let apps = &card.applications;
+    apps.iter()
+        .find(|app| {
+            app.state == APP_STATE_READY
+                && app.type_ == APP_TYPE_USIM
+                && !app.application_identifier_value.is_empty()
+        })
+        .or_else(|| {
+            apps.iter().find(|app| {
+                app.state == APP_STATE_READY && !app.application_identifier_value.is_empty()
+            })
+        })
+        .map(|app| app.application_identifier_value.clone())
+        .ok_or_else(|| format!("no ready application with AID on slot {slot}"))
+}
+
 impl RmQmiCardBackend {
-    pub fn new(slot: u8, channel: u8, aid: &[u8]) -> Result<Self, String> {
+    pub fn new(slot: u8, channel: u8, aid: Option<&[u8]>) -> Result<Self, String> {
         let transport =
             QrtrTransport::open_socket().map_err(|err| format!("open QRTR socket: {err}"))?;
         let mut client = QmiClient::new(transport);
@@ -68,11 +105,16 @@ impl RmQmiCardBackend {
             slot
         };
 
+        let aid = match aid {
+            Some(aid) if !aid.is_empty() => aid.to_vec(),
+            _ => detect_aid(&mut client, slot)?,
+        };
+
         // 0 = allocate a new logical channel; >0 = reuse the given channel.
         // The basic channel (0 on the card) is owned by the modem and QMI
         // rejects APDUs on it (status 1, code 48).
         let channel = if channel == 0 {
-            match block_on(client.open_channel(slot, aid)) {
+            match block_on(client.open_channel(slot, &aid)) {
                 Ok(channel) => channel,
                 Err(err) => {
                     // A previous provider process may have left its logical
@@ -83,7 +125,7 @@ impl RmQmiCardBackend {
                     for stale in 1..=4u8 {
                         let _ = block_on(client.close_channel(slot, stale));
                     }
-                    block_on(client.open_channel(slot, aid))
+                    block_on(client.open_channel(slot, &aid))
                         .map_err(|err| format!("open logical channel: {err}"))?
                 }
             }
