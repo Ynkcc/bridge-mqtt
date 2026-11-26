@@ -27,6 +27,9 @@ pub struct FrontendConfig {
     pub bind_retry: Duration,
     pub bind_timeout: Duration,
     pub watchdog: Duration,
+    /// Cache read-only APDU replies to avoid repeated MQTT round trips during
+    /// SIM initialisation. Disabled by default for safety.
+    pub apdu_cache: bool,
 }
 
 impl Default for FrontendConfig {
@@ -44,6 +47,7 @@ impl Default for FrontendConfig {
             bind_retry: Duration::from_secs(1),
             bind_timeout: Duration::from_secs(15),
             watchdog: Duration::from_secs(10),
+            apdu_cache: false,
         }
     }
 }

@@ -13,7 +13,11 @@ use bridge_mqtt_protocol::{
     from_json, random_id, to_json, validate_node_id, Capability, CardId, CardSpec, ControlAction,
     Envelope, NodeId, Payload, SessionId, TopicError, TopicRef, Topics, BROADCAST,
 };
-use rumqttc::{AsyncClient, Event, EventLoop, Incoming, LastWill, MqttOptions, QoS, Transport};
+use rumqttc::{
+    AsyncClient, Event, EventLoop, Incoming, LastWill, MqttOptions, ProxyAuth, ProxyType, QoS,
+    Transport,
+};
+use serde::Deserialize;
 use tokio::sync::Mutex;
 
 use crate::backend::{CardBackend, CardInfo, UimFrontend};
@@ -28,6 +32,18 @@ pub struct Config {
     pub username: Option<String>,
     pub password: Option<String>,
     pub keep_alive_secs: u64,
+    pub proxy: Option<ProxyConfig>,
+    pub apdu_qos0: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ProxyConfig {
+    pub host: String,
+    pub port: u16,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +126,21 @@ impl Node {
         ));
         if cfg.tls {
             options.set_transport(Transport::tls_with_default_config());
+        }
+        if let Some(proxy) = &cfg.proxy {
+            let auth = match (&proxy.username, &proxy.password) {
+                (Some(username), Some(password)) => ProxyAuth::Basic {
+                    username: username.clone(),
+                    password: password.clone(),
+                },
+                _ => ProxyAuth::None,
+            };
+            options.set_proxy(rumqttc::Proxy {
+                ty: ProxyType::Http,
+                auth,
+                addr: proxy.host.clone(),
+                port: proxy.port,
+            });
         }
         if let (Some(user), Some(password)) = (&cfg.username, &cfg.password) {
             options.set_credentials(user, password);
@@ -264,11 +295,32 @@ impl Node {
         to: &str,
         retain: bool,
     ) -> Result<Envelope, NodeError> {
+        self.publish_with_qos(topic, payload, to, retain, QoS::AtLeastOnce)
+            .await
+    }
+
+    async fn publish_with_qos(
+        &self,
+        topic: &str,
+        payload: Payload,
+        to: &str,
+        retain: bool,
+        qos: QoS,
+    ) -> Result<Envelope, NodeError> {
         let envelope = Envelope::new(&self.cfg.node_id, to, payload);
         self.client
-            .publish(topic, QoS::AtLeastOnce, retain, to_json(&envelope)?)
+            .publish(topic, qos, retain, to_json(&envelope)?)
             .await?;
         Ok(envelope)
+    }
+
+    fn apdu_qos(&self, payload: &Payload) -> QoS {
+        if self.cfg.apdu_qos0 && matches!(payload, Payload::ApduReq { .. } | Payload::ApduResp { .. })
+        {
+            QoS::AtMostOnce
+        } else {
+            QoS::AtLeastOnce
+        }
     }
 
     async fn send_to(&self, to: &str, payload: Payload) -> Result<Envelope, NodeError> {
@@ -276,7 +328,8 @@ impl Node {
             .cfg
             .topics
             .direct_topic(to, payload.session_id())?;
-        self.publish(&topic, payload, to, false).await
+        let qos = self.apdu_qos(&payload);
+        self.publish_with_qos(&topic, payload, to, false, qos).await
     }
 
     async fn card_for_session(&self, session_id: &str) -> Option<Arc<dyn CardBackend>> {
@@ -647,9 +700,16 @@ impl NodeControl {
             .cfg
             .topics
             .direct_topic(to, payload.session_id())?;
+        let qos = if self.cfg.apdu_qos0
+            && matches!(payload, Payload::ApduReq { .. } | Payload::ApduResp { .. })
+        {
+            QoS::AtMostOnce
+        } else {
+            QoS::AtLeastOnce
+        };
         let envelope = Envelope::new(&self.cfg.node_id, to, payload);
         self.client
-            .publish(topic, QoS::AtLeastOnce, false, to_json(&envelope)?)
+            .publish(topic, qos, false, to_json(&envelope)?)
             .await?;
         Ok(envelope)
     }

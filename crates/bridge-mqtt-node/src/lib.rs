@@ -6,4 +6,6 @@ pub mod runtime;
 
 pub use backend::{CardBackend, CardInfo, LoggingFrontend, UimFrontend};
 pub use backends::{MockCardBackend, RmQmiCardBackend};
-pub use runtime::{Config, Node, NodeControl, NodeError, OfferInfo, SessionInfo, SessionState};
+pub use runtime::{
+    Config, Node, NodeControl, NodeError, OfferInfo, ProxyConfig, SessionInfo, SessionState,
+};

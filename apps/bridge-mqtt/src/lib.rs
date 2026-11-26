@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bridge_mqtt_node::{
-    CardBackend, Config, MockCardBackend, Node, NodeControl, OfferInfo, RmQmiCardBackend,
-    SessionState,
+    CardBackend, Config, MockCardBackend, Node, NodeControl, OfferInfo, ProxyConfig,
+    RmQmiCardBackend, SessionState,
 };
 use bridge_mqtt_protocol::{
     validate_node_id, Capability, CardId, ControlAction, TopicError, Topics, DEFAULT_PREFIX,
@@ -39,6 +39,10 @@ pub struct BrokerConfig {
     pub username: Option<String>,
     pub password: Option<String>,
     pub keep_alive_secs: Option<u64>,
+    #[serde(default)]
+    pub proxy: Option<ProxyConfig>,
+    #[serde(default)]
+    pub apdu_qos0: Option<bool>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -66,6 +70,8 @@ pub struct FrontendConfig {
     pub bind_retry_ms: Option<u64>,
     #[serde(default)]
     pub watchdog_ms: Option<u64>,
+    #[serde(default)]
+    pub apdu_cache: Option<bool>,
 }
 
 fn default_frontend_kind() -> String {
@@ -113,6 +119,7 @@ impl FrontendConfig {
         if let Some(ms) = self.watchdog_ms {
             config.watchdog = Duration::from_millis(ms);
         }
+        config.apdu_cache = self.apdu_cache.unwrap_or(false);
         Ok(config)
     }
 }
@@ -160,6 +167,8 @@ pub fn runtime_config(
             .ok()
             .or_else(|| config.broker.password.clone()),
         keep_alive_secs: config.broker.keep_alive_secs.unwrap_or(30),
+        proxy: config.broker.proxy.clone(),
+        apdu_qos0: config.broker.apdu_qos0.unwrap_or(false),
     })
 }
 

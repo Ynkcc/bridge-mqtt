@@ -34,6 +34,9 @@ struct Shared {
     binding: AtomicBool,
     binding_since: Mutex<Instant>,
     changed: Notify,
+    apdu_cache: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
+    apdu_pending_keys: Mutex<HashMap<u64, (Vec<u8>, Option<Vec<u8>>)>>,
+    last_61_command: StdMutex<Vec<u8>>,
 }
 
 /// UimFrontend that bridges MQTT card sessions to a UIM Remote HAL.
@@ -68,6 +71,9 @@ impl UimBridgeFrontend {
             binding: AtomicBool::new(false),
             binding_since: Mutex::new(Instant::now()),
             changed: Notify::new(),
+            apdu_cache: Mutex::new(HashMap::new()),
+            apdu_pending_keys: Mutex::new(HashMap::new()),
+            last_61_command: StdMutex::new(Vec::new()),
         });
         let frontend = Arc::new(Self {
             control: OnceCell::new(),
@@ -124,6 +130,75 @@ impl UimBridgeFrontend {
 
     fn note_activity(&self) {
         *self.shared.last_activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    fn cacheable_apdu(command: &[u8]) -> bool {
+        if command.len() < 2 {
+            return false;
+        }
+        (command[0] == 0x00 || command[0] == 0x80)
+            && matches!(command[1], 0xA4 | 0xB0 | 0xB2 | 0xC0 | 0xF2)
+    }
+
+    fn invalidates_cache(command: &[u8]) -> bool {
+        command.len() >= 2 && matches!(command[1], 0xD4 | 0xDA | 0xDC | 0xD6 | 0xE2)
+    }
+
+    async fn cache_key(&self, command: &[u8]) -> Option<Vec<u8>> {
+        if !self.cfg.apdu_cache || !Self::cacheable_apdu(command) {
+            return None;
+        }
+        if command[1] == 0xC0 {
+            let last = self
+                .shared
+                .last_61_command
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if last.is_empty() {
+                return None;
+            }
+            let mut key = vec![0xC0];
+            key.extend_from_slice(&last);
+            key.extend_from_slice(command);
+            Some(key)
+        } else {
+            Some(command.to_vec())
+        }
+    }
+
+    async fn clear_cache(&self) {
+        self.shared.apdu_cache.lock().await.clear();
+        self.shared.apdu_pending_keys.lock().await.clear();
+        *self
+            .shared
+            .last_61_command
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Vec::new();
+    }
+
+    async fn store_cached_response(&self, seq: u64, result: &Result<Vec<u8>, String>) {
+        let Some((command, key)) = self.shared.apdu_pending_keys.lock().await.remove(&seq) else {
+            return;
+        };
+        let Ok(response) = result else {
+            return;
+        };
+        if response.len() >= 2 {
+            let sw = u16::from_be_bytes([response[response.len() - 2], response[response.len() - 1]]);
+            if sw == 0x9000 || (response[0] == 0x61 && response.len() == 2) {
+                if let Some(key) = key {
+                    self.shared.apdu_cache.lock().await.insert(key, response.clone());
+                }
+            }
+        }
+        if response.first() == Some(&0x61) {
+            *self
+                .shared
+                .last_61_command
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = command;
+        }
     }
 
     async fn signal_loop(&self, mut signals: mpsc::UnboundedReceiver<FrontendSignal>) {
@@ -195,6 +270,37 @@ impl UimBridgeFrontend {
             return;
         };
 
+        let key = match self.cache_key(&job.command).await {
+            Some(key) => Some(key),
+            None => {
+                if Self::invalidates_cache(&job.command) {
+                    self.clear_cache().await;
+                }
+                None
+            }
+        };
+        if let Some(cached_key) = &key {
+            let cached = self.shared.apdu_cache.lock().await.get(cached_key).cloned();
+            if let Some(response) = cached {
+                log::info!(
+                    "APDU_TRACE CACHE_HIT session={} apdu={} resp={}",
+                    session,
+                    hex::encode(&job.command).to_uppercase(),
+                    hex::encode(&response).to_uppercase()
+                );
+                if response.len() == 2 && response[0] == 0x61 {
+                    *self
+                        .shared
+                        .last_61_command
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = job.command.clone();
+                }
+                self.send_apdu_response(0, response);
+                return;
+            }
+        }
+
+        let sent = Instant::now();
         let seq = match control.apdu(&session, &job.command).await {
             Ok(seq) => seq,
             Err(err) => {
@@ -203,6 +309,11 @@ impl UimBridgeFrontend {
                 return;
             }
         };
+        self.shared
+            .apdu_pending_keys
+            .lock()
+            .await
+            .insert(seq, (job.command.clone(), key));
         log::info!(
             "APDU_TRACE HAL_IND instance={:?} slot={} session={} seq={} apdu={}",
             self.cfg.instance,
@@ -225,6 +336,13 @@ impl UimBridgeFrontend {
                     seq,
                     hex::encode(&response).to_uppercase()
                 );
+                log::info!(
+                    "APDU_TRACE LATENCY session={} seq={} ms={} early=true",
+                    session,
+                    seq,
+                    sent.elapsed().as_millis()
+                );
+                self.store_cached_response(seq, &Ok(response.clone())).await;
                 self.send_apdu_response(0, response);
                 return;
             }
@@ -232,6 +350,12 @@ impl UimBridgeFrontend {
         }
         let outcome = tokio::time::timeout(self.cfg.apdu_timeout, rx).await;
         self.shared.pending.lock().await.remove(&seq);
+        log::info!(
+            "APDU_TRACE LATENCY session={} seq={} ms={} early=false",
+            session,
+            seq,
+            sent.elapsed().as_millis()
+        );
 
         match outcome {
             Ok(Ok(Ok(response))) => {
@@ -352,6 +476,7 @@ impl UimBridgeFrontend {
 
     /// Complete an APDU by seq, whether the provider replied with data or an error.
     async fn resolve_apdu(&self, seq: u64, result: Result<Vec<u8>, String>) {
+        self.store_cached_response(seq, &result).await;
         if let Some(tx) = self.shared.pending.lock().await.remove(&seq) {
             let _ = tx.send(result);
             return;
@@ -394,6 +519,7 @@ impl UimFrontend for UimBridgeFrontend {
         *self.shared.atr.lock().unwrap_or_else(|e| e.into_inner()) = atr.clone();
         self.shared.binding.store(false, Ordering::SeqCst);
         *self.shared.session.lock().await = Some(session_id.to_string());
+        self.clear_cache().await;
         self.note_activity();
         self.shared.changed.notify_waiters();
 
@@ -447,6 +573,7 @@ impl UimFrontend for UimBridgeFrontend {
             log::warn!("UIM session {session_id} closed");
             current.take();
             drop(current);
+            self.clear_cache().await;
             self.shared.changed.notify_waiters();
             // Explicit CLI close must remove the virtual card, otherwise the
             // modem keeps talking to a dead session and never falls back to
